@@ -45,6 +45,11 @@ Use [the CLI reference](docs/operations.md#cli) for rotation, grant changes,
 revocation, trusted commands and the loopback proxy. For MCP registration and
 optional Hub administration, follow the [operator guide](docs/operations.md).
 
+Agent Secrets 0.1.2 with Agent Hub 0.4.54 supports a vault that starts locked
+and unlocks with a WebAuthn PRF-capable passkey or a recovery secret. Back up
+legacy state before activating, retire older Hub instances, and protect the
+recovery secret off-host. See the [activation and recovery procedure](docs/operations.md#activate-and-recover-a-passkey-vault).
+
 ## MCP tools
 
 | Tool | Purpose |

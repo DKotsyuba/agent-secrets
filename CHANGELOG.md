@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.1.2
+
+### Added
+
+- Optional passkey and recovery unlock with Agent Hub 0.4.54. Activation
+  re-encrypts the vault with a fresh data key and converts it to a format
+  that starts locked and cannot be opened by legacy executables.
+- Owner Hub sessions with per-tab logout and a global vault lock that
+  blocks new agent credential access until unlock.
+
 ## 0.1.1 - 2026-12-17
 
 ### Changed

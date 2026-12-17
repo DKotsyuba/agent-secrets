@@ -14,7 +14,7 @@
    Use only the host's approved access to the socket directory and socket.
    The owner and any intended agent account need socket access before the
    service can evaluate key grants.
-2. Before starting the service, have the owner provision a file containing
+2. For a new legacy vault, have the owner provision a file containing
    exactly 32 cryptographically random raw bytes at
    `/etc/agent-secrets/master.key`. Set its owner to the service UID and
    mode to `0600`. The key stays outside the service-owned state directory
@@ -60,7 +60,7 @@ or unit syntax check alone cannot establish effective host isolation.
 
 For `put` and `rotate`, protected credential values use only visible ASCII
 bytes (`0x21` through `0x7E`). `rotate` replaces a single stored credential.
-The master key continues to protect the state and must be backed up separately.
+Back up the vault and its matching unlock material as described below.
 
 Take the current revision from `list` before rotating, changing grants or
 revoking. If confirmation is lost or a revision conflicts, read current
@@ -127,18 +127,28 @@ in Hub.
 
 Schedule a consistent backup with the administrator. Stop the service and
 copy its state from `/var/lib/agent-secrets` while writes are quiescent.
-Back up the matching `/etc/agent-secrets/master.key` separately. Treat both
-copies as sensitive and restrict access to each. Record the service and owner
-UID configuration and binary version without including values in backup notes.
-Back up the optional Hub token independently or provision a new one during
-recovery.
+For a legacy vault, separately back up the matching
+`/etc/agent-secrets/master.key`. For a converted vault, retain the v2 state
+and separately protect recovery material that unlocks that snapshot. Older
+snapshots can still accept their original passkeys or recovery secret.
+Record the service and owner UID configuration and binary version without
+including secret material. Back up the optional legacy Hub token separately
+or provision a new one during legacy recovery.
+
+Removing a passkey or replacing the recovery secret updates the live slots
+without rotating the v2 data key. Someone with an old v2 header and its
+then-valid passkey-derived key or recovery secret can recover the data key
+and decrypt later snapshots encrypted with it if they obtain those snapshots.
+Protect all copies, including saved headers, and retire obsolete copies
+according to your retention policy.
 
 To restore, take the service offline and preserve the current files for
-recovery. Restore the state directory to `/var/lib/agent-secrets` with
-mode `0700` and its matching key to `/etc/agent-secrets/master.key` with
-mode `0600`, both owned by the dedicated service UID. Check the expected
-server UID and the owner UID in `service.env` before starting the compatible
-service.
+recovery. Restore the state directory to `/var/lib/agent-secrets` with mode
+`0700` and dedicated service UID ownership. For legacy state, also restore
+its matching key file with mode `0600` and service UID ownership. Check
+the expected server UID and the owner UID in `service.env` before starting
+a compatible service. A converted vault starts locked and requires a passkey
+or recovery secret valid for the restored snapshot.
 Review metadata, audit, expiry and grants before restoring agent access. An
 older snapshot can restore previous grants or credential values. Reconcile
 them with the current authorization decisions, including any revocations and
@@ -147,17 +157,58 @@ data before relying on backups.
 
 ## Optional Hub administration
 
-With Hub 0.4.51, explicitly configure the integration under the same Unix UID
+With Hub 0.4.54, explicitly configure the integration under the same Unix UID
 as the Agent Secrets owner and provide the service socket and expected
-service UID. Provision a private owner-only `0600` token file at
+service UID. For legacy mode, provision a private owner-only `0600` token file at
 `~/.config/agent-secrets/hub.token` containing a random 64-character lowercase
 hex token. Use an approved private source of randomness and keep the token out
 of shell history, URLs and logs.
 
-From a private terminal on the Hub host, the owner can retrieve the token with
+In legacy mode, the owner can retrieve the token from a private terminal on
+the Hub host with
 `cat ~/.config/agent-secrets/hub.token`. Paste it into the Hub unlock field
-in a trusted same-origin session and lock the panel when finished. Hub keeps
-the token in memory only while unlocked and requires it even for listing.
+in a trusted same-origin HTTPS session and lock the panel when finished. If
+browser storage is permitted, Hub keeps the verified legacy token in the
+tab's `sessionStorage`. Hub requires owner proof even for listing. In
+passkey mode, only the opaque session is stored there.
 The panel supports listing, audit, creation, rotation, grant changes and
 revocation. As in the CLI, a project label organizes the
 view while access belongs to the numeric Unix UID across all projects.
+
+### Activate and recover a passkey vault
+
+1. Take a consistent pre-activation backup of the legacy vault and its matching
+   master key. Preserve it securely for legacy recovery.
+2. Upgrade the daemon to Agent Secrets 0.1.2 first and keep the vault in legacy
+   mode while upgrading Hub to 0.4.54. Retire all older Hub instances before
+   activation. An old Hub runs with raw local owner authority and can bypass
+   the new Hub session boundary while the vault is open. Keep wrapper
+   failures closed. Never fall back to raw owner requests.
+3. Activate in the trusted HTTPS Hub using a discoverable WebAuthn credential
+   with PRF support and explicit user verification. Store the recovery secret
+   securely off-host, separately from vault backups. A failed or lost reply
+   can follow a successful conversion. Keep the recovery secret and check
+   vault status before attempting activation again. Add a second usable
+   passkey and verify that it unlocks before relying on passkey access.
+4. After activation, take a v2 backup. The old master key file is unused
+   for the converted vault. Keep any legacy backup and matching master key
+   restricted for as long as you retain them. Never run a legacy executable
+   against converted state. Returning to legacy requires restoring a legacy
+   snapshot and matching key, which discards changes made since the snapshot.
+
+If a passkey is lost, unlock with another passkey or the recovery secret. Add
+and verify the replacement before removing the old passkey. Replace exposed
+recovery material and update the off-host copy. Keep the unlock material
+needed for any retained snapshots you intend to restore. Losing all usable
+passkeys and matching recovery material makes a v2 vault unrecoverable.
+If the vault data key or stored credentials may have been exposed, move to
+a fresh vault data key, re-enroll passkeys, establish new recovery material
+and rotate affected credentials at their upstream providers.
+
+Use tab logout to revoke one Hub session. Use global lock to revoke all
+sessions and block new agent credential access until an authorized unlock.
+Values already delivered remain exposed to their recipients. A protected
+request already in flight can succeed upstream while the caller receives
+`unavailable` and the audit trail has no record of that success. Check the
+upstream outcome and avoid automatic retries.
+A restart also leaves a converted vault locked.

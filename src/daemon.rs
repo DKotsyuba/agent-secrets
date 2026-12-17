@@ -6,7 +6,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
             net::SocketAddr,
         },
     },
@@ -21,14 +21,17 @@ use serde::{
 };
 use serde_json::{Map, Value};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
     time::timeout,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::{proxy, vault::Vault};
+use crate::{
+    proxy,
+    vault::{Vault, hub_request, valid_hex},
+};
 
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
@@ -56,7 +59,7 @@ pub(crate) async fn serve(
     if socket_metadata.uid() != service_uid || socket_metadata.mode() & 0o022 != 0 {
         return Err("unavailable");
     }
-    let state_dir = private_state_dir(state_dir, service_uid)?;
+    let state_dir = state_path(state_dir, service_uid)?;
     if state_dir == socket_dir {
         return Err("unavailable");
     }
@@ -102,20 +105,11 @@ fn resolve_dir(path: &Path, service_uid: u32) -> Result<PathBuf, Code> {
     Ok(path)
 }
 
-/// Creates the state directory with private permissions or verifies an existing one.
-fn private_state_dir(path: &Path, service_uid: u32) -> Result<PathBuf, Code> {
+/// Validate ancestors without following or creating the final component.
+/// Vault::open pins and checks that directory and syncs its parent on creation.
+fn state_path(path: &Path, service_uid: u32) -> Result<PathBuf, Code> {
     let name = path.file_name().ok_or("unavailable")?;
-    let path = resolve_dir(parent_dir(path), service_uid)?.join(name);
-    match fs::DirBuilder::new().mode(0o700).create(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err("unavailable"),
-    }
-    let meta = fs::symlink_metadata(&path).map_err(|_| "unavailable")?;
-    if !meta.is_dir() || meta.uid() != service_uid || meta.mode() & 0o777 != 0o700 {
-        return Err("unavailable");
-    }
-    Ok(path)
+    Ok(resolve_dir(parent_dir(path), service_uid)?.join(name))
 }
 
 /// Serializes startup in this directory and publishes a pre-permissioned socket atomically.
@@ -169,25 +163,49 @@ async fn handle_connection(mut stream: UnixStream, vault: SharedVault, owner_uid
     let _ = timeout(IO_TIMEOUT, stream.write_all(&reply)).await;
 }
 
-/// Reads exactly one bounded UTF-8 JSON frame, including its terminating newline.
+/// Read a bounded frame directly into wipeable storage. Include the newline
+/// in the byte budget and avoid a second buffered copy of credentials.
 async fn read_request(reader: impl AsyncRead + Unpin) -> Result<Value, Code> {
-    let mut reader = BufReader::new(reader).take(MAX_LINE as u64);
-    let mut bytes = Zeroizing::new(Vec::new());
-    reader
-        .read_until(b'\n', &mut bytes)
-        .await
-        .map_err(|_| "invalid_request")?;
-    if bytes.pop() != Some(b'\n') {
-        return Err("invalid_request");
+    let mut reader = reader.take(MAX_LINE as u64);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(16 * 1024));
+    loop {
+        let start = bytes.len();
+        if reader
+            .read_buf(&mut *bytes)
+            .await
+            .map_err(|_| "invalid_request")?
+            == 0
+        {
+            return Err("invalid_request");
+        }
+        if let Some(end) = bytes[start..].iter().position(|b| *b == b'\n') {
+            bytes.truncate(start + end);
+            break;
+        }
     }
     let line = std::str::from_utf8(&bytes).map_err(|_| "invalid_request")?;
     let RequestObject(fields) = serde_json::from_str(line).map_err(|_| "invalid_request")?;
-    let req = Value::Object(fields);
-    validate_request(&req)?;
+    let mut req = Value::Object(fields);
+    if let Err(code) = validate_request(&req) {
+        clear_sensitive(&mut req);
+        return Err(code);
+    }
     Ok(req)
 }
 
-/// Decodes a top-level object with unique field names, including the operation discriminator.
+/// Clear owned proofs and credentials, including IDs rejected for aliasing a secret.
+fn clear_sensitive(value: &mut Value) {
+    for field in ["id", "key", "recovery", "session", "value"] {
+        if let Some(Value::String(secret)) = value.get_mut(field) {
+            secret.zeroize();
+        }
+    }
+    if let Some(inner) = value.get_mut("request") {
+        clear_sensitive(inner);
+    }
+}
+
+/// Require unique operation fields in both the outer and wrapped objects.
 struct RequestObject(Map<String, Value>);
 
 impl<'de> Deserialize<'de> for RequestObject {
@@ -204,10 +222,16 @@ impl<'de> Deserialize<'de> for RequestObject {
 
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
                 let mut fields = Map::new();
-                while let Some((key, value)) = access.next_entry()? {
-                    if fields.insert(key, value).is_some() {
+                while let Some(key) = access.next_key::<String>()? {
+                    if fields.contains_key(&key) {
                         return Err(de::Error::custom("duplicate request field"));
                     }
+                    let value = if key == "request" {
+                        Value::Object(access.next_value::<RequestObject>()?.0)
+                    } else {
+                        access.next_value()?
+                    };
+                    fields.insert(key, value);
                 }
                 Ok(RequestObject(fields))
             }
@@ -222,6 +246,14 @@ fn validate_request(req: &Value) -> Result<(), Code> {
     let fields = req.as_object().ok_or("invalid_request")?;
     let expected: &[&str] = match req["op"].as_str() {
         Some("list" | "audit") => &[],
+        Some("hub") => &["session", "request"],
+        Some("vault_status") => &[],
+        Some("vault_unlock") => &["key"],
+        Some("vault_activate") => &["id", "key", "recovery"],
+        Some("vault_keys" | "vault_logout" | "vault_lock") => &["session"],
+        Some("vault_add") => &["session", "id", "key"],
+        Some("vault_remove") => &["session", "id"],
+        Some("vault_recovery") => &["session", "recovery"],
         Some("env") => &["name"],
         Some("request") => &["name", "body"],
         Some("rotate") => &["name", "revision", "value"],
@@ -242,6 +274,19 @@ fn validate_request(req: &Value) -> Result<(), Code> {
     };
     if fields.len() != expected.len() + 1 || expected.iter().any(|key| !fields.contains_key(*key)) {
         return Err("invalid_request");
+    }
+    for name in ["session", "id", "key", "recovery"] {
+        if let Some(value) = fields.get(name) {
+            if name == "session" && req["op"] == "hub" && value.is_null() {
+                continue;
+            }
+            if !value.as_str().is_some_and(valid_hex) {
+                return Err("invalid_request");
+            }
+        }
+    }
+    if req["op"] == "hub" {
+        return validate_request(hub_request(req)?);
     }
     if fields.contains_key("name") && !req["name"].as_str().is_some_and(valid_name) {
         return Err("invalid_request");
@@ -334,12 +379,20 @@ async fn with_vault<T: Send + 'static>(
 }
 
 /// Dispatches validated requests and returns a bounded wire reply without diagnostic details.
-async fn dispatch(vault: SharedVault, uid: u32, owner: bool, req: Value) -> Zeroizing<Vec<u8>> {
+async fn dispatch(vault: SharedVault, uid: u32, owner: bool, mut req: Value) -> Zeroizing<Vec<u8>> {
     if req["op"] == "request" {
         return dispatch_request(vault, uid, owner, req).await;
     }
-    let result = with_vault(vault, move |vault| vault.apply(uid, owner, &req)).await;
-    match result.and_then(|data| success_reply(&data).ok_or("unavailable")) {
+    let result = with_vault(vault, move |vault| {
+        let result = vault.apply(uid, owner, &req);
+        clear_sensitive(&mut req);
+        let mut data = result?;
+        let reply = success_reply(&data).ok_or("unavailable");
+        clear_sensitive(&mut data);
+        reply
+    })
+    .await;
+    match result {
         Ok(reply) => reply,
         Err(code) => error_reply(code),
     }
@@ -411,7 +464,7 @@ fn success_reply(data: &Value) -> Option<Zeroizing<Vec<u8>>> {
         data: &'a Value,
     }
 
-    let mut buffer = ReplyBuffer(Zeroizing::new(Vec::new()));
+    let mut buffer = ReplyBuffer(Zeroizing::new(Vec::with_capacity(128)));
     serde_json::to_writer(&mut buffer, &Success { ok: true, data }).ok()?;
     buffer.0.push(b'\n');
     Some(buffer.0)
@@ -441,8 +494,27 @@ mod tests {
             b"{\"op\":\"request\",\"name\":\"KEY\"}\n",
             b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":1,\"uids\":[4294967296]}\n",
             b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":9007199254740992,\"uids\":[]}\n",
+            b"{\"op\":\"hub\",\"request\":{\"op\":\"list\"}}\n",
+            b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"list\",\"op\":\"audit\"}}\n",
+            b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"env\",\"name\":\"KEY\"}}\n",
+            b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"list\",\"uid\":1}}\n",
+            b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"vault_status\"}}\n",
+            b"{\"op\":\"vault_status\",\"session\":null}\n",
+            b"{\"op\":\"vault_unlock\",\"key\":\"deadbeef\"}\n",
+            b"{\"op\":\"vault_keys\",\"session\":null}\n",
         ] {
             assert_eq!(read_request(input).await, Err("invalid_request"));
+        }
+        for invalid in [
+            "A".repeat(64),
+            "0".repeat(63),
+            "0".repeat(65),
+            "é".repeat(32),
+        ] {
+            assert_eq!(
+                validate_request(&json!({"op":"vault_lock","session":invalid})),
+                Err("invalid_request")
+            );
         }
 
         let grant = read_request(

@@ -2,11 +2,13 @@
 //! Each operation opens the current snapshot under the lifetime lock. Plaintext
 //! entries are dropped after the operation, including on a failed replacement.
 
-use ring::{
-    aead,
-    rand::{SecureRandom, SystemRandom},
-};
-use rustix::fs::{self, AtFlags, CWD, Mode, OFlags, ResolveFlags};
+mod control;
+mod envelope;
+
+use control::Mode;
+pub(crate) use control::{hub_request, valid_hex};
+use envelope::Key;
+use rustix::fs::{self, AtFlags, CWD, OFlags, ResolveFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -295,9 +297,9 @@ impl State {
 /// Nonblocking open keeps a substituted FIFO from hanging startup.
 fn open_path(dir: impl AsFd, path: &Path, flags: OFlags) -> io::Result<File> {
     let mode = if flags.contains(OFlags::CREATE) {
-        Mode::RUSR | Mode::WUSR
+        fs::Mode::RUSR | fs::Mode::WUSR
     } else {
-        Mode::empty()
+        fs::Mode::empty()
     };
     Ok(fs::openat2(
         dir,
@@ -334,7 +336,7 @@ fn directory(path: &Path) -> io::Result<File> {
                 .unwrap_or(Path::new("."));
             let parent = open_path(CWD, parent, flags)?;
             let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-            fs::mkdirat(&parent, name, Mode::RWXU)?;
+            fs::mkdirat(&parent, name, fs::Mode::RWXU)?;
             parent.sync_all()?;
             open_path(&parent, Path::new(name), flags)?
         }
@@ -347,25 +349,35 @@ fn directory(path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
-/// Exclusive owner of one encrypted snapshot and its persistent lock inode.
+/// Read the legacy secret only for an unversioned file or first initialization.
+fn legacy_key(path: &Path) -> Result<Key, &'static str> {
+    let mut file = private_file(CWD, path, OFlags::RDONLY).map_err(unavailable)?;
+    let mut raw = Zeroizing::new([0u8; 32]);
+    if file.metadata().map_err(unavailable)?.len() != 32 {
+        return Err(UNAVAILABLE);
+    }
+    file.read_exact(&mut *raw).map_err(unavailable)?;
+    Ok(raw)
+}
+
+/// Exclusive owner of the pinned directory and persistent lock, even while sealed.
 pub(crate) struct Vault {
     dir: File,
     _lock: File,
-    key: aead::LessSafeKey,
+    mode: Mode,
 }
 
 impl Vault {
-    /// Lock, then authenticate existing state or durably initialize a new vault.
-    /// A surviving lock file prevents treating lost data as an empty vault.
+    /// Authenticate legacy data or start locked with v2. A surviving lock file
+    /// prevents initializing over lost data. Validate a first-time key before
+    /// creating that marker so a setup error remains retryable.
     pub(crate) fn open(state_dir: &Path, key_file: &Path) -> Result<Self, &'static str> {
-        let mut file = private_file(CWD, key_file, OFlags::RDONLY).map_err(unavailable)?;
-        let mut raw = Zeroizing::new([0u8; 32]);
-        if file.metadata().map_err(unavailable)?.len() != 32 {
-            return Err(UNAVAILABLE);
-        }
-        file.read_exact(&mut *raw).map_err(unavailable)?;
-        let key = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &*raw).map_err(unavailable)?;
         let dir = directory(state_dir).map_err(unavailable)?;
+        let initial = match fs::statat(&dir, DATA, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Some(legacy_key(key_file)?),
+            Err(_) => return Err(UNAVAILABLE),
+            Ok(_) => None,
+        };
         let lock_path = Path::new(LOCK);
         let (lock, fresh) = match private_file(
             &dir,
@@ -383,16 +395,24 @@ impl Vault {
         if lock.metadata().map_err(unavailable)?.len() != 0 {
             return Err(UNAVAILABLE);
         }
-        let vault = Self {
+        let mut vault = Self {
             dir,
             _lock: lock,
-            key: aead::LessSafeKey::new(key),
+            mode: Mode::Locked,
         };
         match private_file(&vault.dir, Path::new(DATA), OFlags::RDONLY) {
             Ok(file) => {
-                vault.decrypt(file)?;
+                let mut bytes = Self::read_file(file)?;
+                if bytes.starts_with(b"agent-secrets/") {
+                    envelope::Slots::parse(&bytes)?;
+                } else {
+                    let key = legacy_key(key_file)?;
+                    envelope::decrypt(&key, &[], &mut bytes)?;
+                    vault.mode = Mode::Legacy(key);
+                }
             }
             Err(e) if fresh && e.kind() == io::ErrorKind::NotFound => {
+                vault.mode = Mode::Legacy(initial.ok_or(UNAVAILABLE)?);
                 vault.save(&State::default())?
             }
             Err(_) => return Err(UNAVAILABLE),
@@ -400,8 +420,8 @@ impl Vault {
         Ok(vault)
     }
 
-    /// Read bounded nonce || ciphertext || tag and authenticate before parsing.
-    fn decrypt(&self, file: File) -> Result<State, &'static str> {
+    /// Bound reads even if an opened file grows concurrently.
+    fn read_file(file: File) -> Result<Zeroizing<Vec<u8>>, &'static str> {
         let mut bytes = Zeroizing::new(Vec::new());
         file.take(MAX_FILE as u64 + 1)
             .read_to_end(&mut bytes)
@@ -409,43 +429,45 @@ impl Vault {
         if bytes.len() > MAX_FILE {
             return Err(UNAVAILABLE);
         }
-        let (nonce, data) = bytes
-            .split_at_mut_checked(aead::NONCE_LEN)
-            .ok_or(UNAVAILABLE)?;
-        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).map_err(unavailable)?;
-        let plain = self
-            .key
-            .open_in_place(nonce, aead::Aad::from(FORMAT), data)
-            .map_err(unavailable)?;
-        serde_json::from_slice(plain).map_err(unavailable)
+        Ok(bytes)
     }
 
-    /// Recheck the file and its authentication on every operation.
+    /// Recheck owner, permissions and link count on every read.
+    fn read(&self) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        Self::read_file(
+            private_file(&self.dir, Path::new(DATA), OFlags::RDONLY).map_err(unavailable)?,
+        )
+    }
+
+    /// Refuse locked operations and authenticate the current snapshot before use.
     fn load(&self) -> Result<State, &'static str> {
-        self.decrypt(private_file(&self.dir, Path::new(DATA), OFlags::RDONLY).map_err(unavailable)?)
+        let (key, header) = self.mode.encryption()?;
+        envelope::decrypt(key, &header, &mut self.read()?)
     }
 
-    /// Seal with a fresh OS-random nonce before touching the filesystem.
+    /// Seal and durably replace a snapshot under the current key.
     fn save(&self, state: &State) -> Result<(), &'static str> {
-        let mut bytes = Zeroizing::new(serde_json::to_vec(state).map_err(unavailable)?);
-        let mut nonce = [0u8; aead::NONCE_LEN];
-        SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
-        self.key
-            .seal_in_place_append_tag(
-                aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(FORMAT),
-                &mut *bytes,
-            )
-            .map_err(unavailable)?;
-        if bytes.len() + nonce.len() > MAX_FILE {
-            return Err(UNAVAILABLE);
-        }
-        self.replace(&nonce, &bytes).map_err(unavailable)
+        self.replace(&self.mode, state).map_err(unavailable)?;
+        self.dir.sync_all().map_err(unavailable)
     }
 
-    /// Sync ciphertext before the atomic rename and the directory afterwards.
-    /// Use the pinned directory for all paths, even if an ancestor is renamed.
-    fn replace(&self, nonce: &[u8], ciphertext: &[u8]) -> io::Result<()> {
+    /// The rename commits the change. Retire old proofs immediately, even
+    /// if the subsequent directory sync reports uncertain crash durability.
+    fn commit(&mut self, mode: Mode, state: &State) -> Result<(), &'static str> {
+        self.replace(&mode, state).map_err(unavailable)?;
+        self.mode = mode;
+        self.dir.sync_all().map_err(unavailable)
+    }
+
+    /// Seal before touching disk. Sync the temporary file before renaming in
+    /// the pinned directory. The caller must sync the directory after success.
+    fn replace(&self, mode: &Mode, state: &State) -> io::Result<()> {
+        let (key, header) = mode.encryption().map_err(io::Error::other)?;
+        let (nonce, ciphertext) =
+            envelope::encrypt(key, &header, state).map_err(io::Error::other)?;
+        if header.len() + nonce.len() + ciphertext.len() > MAX_FILE {
+            return Err(io::Error::other(UNAVAILABLE));
+        }
         let temp = format!(".vault-{nonce:02x?}");
         let path = Path::new(&temp);
         let mut file = private_file(
@@ -454,8 +476,9 @@ impl Vault {
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
         )?;
         let mut write = || -> io::Result<()> {
-            file.write_all(nonce)?;
-            file.write_all(ciphertext)?;
+            file.write_all(&header)?;
+            file.write_all(&nonce)?;
+            file.write_all(&ciphertext)?;
             file.sync_all()?;
             fs::renameat(&self.dir, path, &self.dir, DATA)?;
             Ok(())
@@ -464,7 +487,7 @@ impl Vault {
             fs::unlinkat(&self.dir, path, AtFlags::empty())?;
             return Err(e);
         }
-        self.dir.sync_all()
+        Ok(())
     }
 
     /// Execute a non-proxy operation and persist its outcome before releasing data.
@@ -475,6 +498,16 @@ impl Vault {
         req: &Value,
     ) -> Result<Value, &'static str> {
         let op: &str = field(req, "op")?;
+        if op == "hub" || op.starts_with("vault_") {
+            if !owner {
+                return Err(FORBIDDEN);
+            }
+            return if op == "hub" {
+                self.hub(uid, req)
+            } else {
+                self.control(op, req)
+            };
+        }
         let fields = match op {
             "list" | "audit" => 1,
             "env" => 2,
@@ -571,6 +604,7 @@ impl Vault {
 )]
 mod tests {
     use super::*;
+    use ring::aead;
     use std::{
         fs::{self as disk, Permissions},
         os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
@@ -927,6 +961,199 @@ mod tests {
         assert!(Vault::open(&state_dir, &key).is_err());
         disk::remove_file(&path).unwrap();
         assert!(Vault::open(&state_dir, &key).is_err());
+    }
+
+    /// Migrate real grants, check both proof modes and exercise lock without restart.
+    #[test]
+    fn migration_preserves_grants_and_retires_legacy_authority() {
+        let (dir, master) = fixture();
+        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        let mut hub = json!({"op":"hub","session":null,"request":put()});
+        assert_eq!(vault.apply(42, false, &hub), Err(FORBIDDEN));
+        vault.apply(1, true, &hub).unwrap();
+        hub["request"] = json!({"op":"list"});
+        hub["session"] = json!("01".repeat(32));
+        assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
+        let path = dir.path().join(DATA);
+        let legacy = disk::read(&path).unwrap();
+        let mut setup = json!({"op":"vault_activate","id":"01".repeat(32),"key":"02".repeat(32),"recovery":"03".repeat(32)});
+        assert_eq!(vault.apply(42, false, &setup), Err(FORBIDDEN));
+        for invalid in ["00", "01", "03", "11"] {
+            setup["key"] = json!(invalid.repeat(32));
+            assert_eq!(vault.apply(1, true, &setup), Err(INVALID));
+            assert_eq!(disk::read(&path).unwrap(), legacy);
+        }
+        setup["key"] = json!("02".repeat(32));
+        let first = vault.apply(1, true, &setup).unwrap();
+        let bytes = disk::read(&path).unwrap();
+        let (key, _) = vault.mode.encryption().unwrap();
+        assert!(
+            !bytes
+                .windows(32)
+                .any(|w| w == **key || w == [2; 32] || w == [3; 32])
+        );
+        assert!(envelope::decrypt(&legacy_key(&master).unwrap(), &[], &mut bytes.clone()).is_err());
+        hub["session"] = Value::Null;
+        assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
+        hub["session"] = first["session"].clone();
+        assert_eq!(vault.apply(1, true, &hub).unwrap()[0]["uids"], json!([42]));
+        assert!(vault.authorize(42, false, "SERVICE_TOKEN").is_ok());
+        assert_eq!(
+            vault.authorize(43, false, "SERVICE_TOKEN").err(),
+            Some(FORBIDDEN)
+        );
+        let unlock = json!({"op":"vault_unlock","key":"03".repeat(32)});
+        let second = vault.apply(1, true, &unlock).unwrap();
+        let lock = json!({"op":"vault_lock","session":second["session"]});
+        assert_eq!(vault.apply(42, false, &lock), Err(FORBIDDEN));
+        vault.apply(1, true, &lock).unwrap();
+        assert!(Vault::open(dir.path(), &master).is_err());
+        assert_eq!(
+            vault.authorize(42, false, "SERVICE_TOKEN").err(),
+            Some(UNAVAILABLE)
+        );
+        assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
+        vault.apply(1, true, &unlock).unwrap();
+        assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
+        assert_eq!(vault.apply(1, true, &lock), Err(FORBIDDEN));
+        assert_eq!(
+            vault.apply(1, true, &json!({"op":"vault_unlock","key":"11".repeat(32)})),
+            Err(FORBIDDEN)
+        );
+    }
+
+    /// Neither tab's bearer may become a public ID or a persistent unlock secret.
+    #[test]
+    fn enrollment_rejects_live_sessions_without_changing_slots() {
+        let (dir, master) = fixture();
+        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        let mut call = |req: Value| vault.apply(1, true, &req);
+        let id = "01".repeat(32);
+        let setup =
+            json!({"op":"vault_activate","id":id,"key":"02".repeat(32),"recovery":"03".repeat(32)});
+        let first = call(setup).unwrap()["session"].take();
+        let second =
+            call(json!({"op":"vault_unlock","key":"02".repeat(32)})).unwrap()["session"].take();
+        let path = dir.path().join(DATA);
+        let before = disk::read(&path).unwrap();
+        for token in [&first, &second] {
+            for req in [
+                json!({"op":"vault_add","session":first,"id":token,"key":"05".repeat(32)}),
+                json!({"op":"vault_add","session":first,"id":"04".repeat(32),"key":token}),
+                json!({"op":"vault_recovery","session":first,"recovery":token}),
+            ] {
+                assert_eq!(call(req), Err("conflict"));
+            }
+        }
+        assert_eq!(
+            call(json!({"op":"vault_recovery","session":first,"recovery":id})),
+            Err("conflict")
+        );
+        assert!(disk::read(path).unwrap() == before);
+        for token in [&first, &second] {
+            let keys = call(json!({"op":"vault_keys","session":token})).unwrap();
+            assert!(keys == json!({"ids":[id]}));
+            assert_eq!(
+                call(json!({"op":"vault_unlock","key":token})).err(),
+                Some(FORBIDDEN)
+            );
+        }
+    }
+
+    /// Proofs stay independent and edits revoke competing sessions only on success.
+    #[test]
+    fn slot_changes_require_distinct_material_and_revoke_old_proofs() {
+        let (dir, master) = fixture();
+        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        let mut call = |req: Value| vault.apply(1, true, &req);
+        let session = call(json!({"op":"vault_activate","id":"01".repeat(32),"key":"02".repeat(32),"recovery":"03".repeat(32)})).unwrap()["session"].take();
+        let unlock = |key: &str| json!({"op":"vault_unlock","key":key.repeat(32)});
+        let keys = |auth: &Value| json!({"op":"vault_keys","session":auth});
+        let other = call(unlock("03")).unwrap()["session"].take();
+        let remove = json!({"op":"vault_remove","session":session,"id":"01".repeat(32)});
+        assert_eq!(call(remove.clone()), Err("conflict"));
+        let add = |id: &str, key: &str| json!({"op":"vault_add","session":session,"id":id.repeat(32),"key":key.repeat(32)});
+        for (id, key) in [
+            ("01", "05"),
+            ("02", "05"),
+            ("03", "05"),
+            ("04", "01"),
+            ("04", "02"),
+            ("04", "03"),
+        ] {
+            assert_eq!(call(add(id, key)), Err("conflict"));
+        }
+        call(add("04", "05")).unwrap();
+        assert_eq!(
+            call(keys(&other)).unwrap(),
+            json!({"ids":["01".repeat(32),"04".repeat(32)]})
+        );
+        call(remove).unwrap();
+        assert_eq!(call(keys(&other)), Err(FORBIDDEN));
+        assert_eq!(call(unlock("02")), Err(FORBIDDEN));
+        let other = call(unlock("05")).unwrap()["session"].take();
+        call(json!({"op":"vault_recovery","session":session,"recovery":"06".repeat(32)})).unwrap();
+        assert_eq!(call(keys(&other)), Err(FORBIDDEN));
+        assert_eq!(call(unlock("03")), Err(FORBIDDEN));
+        let other = call(unlock("06")).unwrap()["session"].take();
+        call(json!({"op":"vault_logout","session":other})).unwrap();
+        assert_eq!(call(keys(&other)), Err(FORBIDDEN));
+        for i in 1..8 {
+            call(add(&format!("a{i}"), &format!("b{i}"))).unwrap();
+        }
+        assert_eq!(call(add("a8", "b8")), Err("conflict"));
+        assert_eq!(
+            call(keys(&session)).unwrap()["ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+    }
+
+    /// Authentication covers unused slots, the payload and version, even without master.key.
+    #[test]
+    fn locked_start_checks_header_and_authenticates_all_slots_on_unlock() {
+        let (dir, master) = fixture();
+        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        vault.apply(1, true, &json!({"op":"vault_activate","id":"01".repeat(32),"key":"02".repeat(32),"recovery":"03".repeat(32)})).unwrap();
+        let path = dir.path().join(DATA);
+        let bytes = disk::read(&path).unwrap();
+        let (_, header) = vault.mode.encryption().unwrap();
+        drop(vault);
+        let mut damaged = bytes.clone();
+        damaged[b"agent-secrets/v".len()] = b'9';
+        disk::write(&path, damaged).unwrap();
+        assert!(Vault::open(dir.path(), &master).is_err());
+        disk::remove_file(&master).unwrap();
+        disk::write(&path, &bytes).unwrap();
+        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        let unlock = json!({"op":"vault_unlock","key":"03".repeat(32)});
+        for index in [header.len() - 1, bytes.len() - 1] {
+            let mut damaged = bytes.clone();
+            damaged[index] ^= 1;
+            disk::write(&path, &damaged).unwrap();
+            assert_eq!(vault.apply(1, true, &unlock), Err(UNAVAILABLE));
+            assert_eq!(vault.apply(1, true, &put()), Err(UNAVAILABLE));
+            assert_eq!(disk::read(&path).unwrap(), damaged);
+        }
+        disk::write(&path, bytes).unwrap();
+        vault.apply(1, true, &unlock).unwrap();
+        vault.apply(1, true, &put()).unwrap();
+    }
+
+    /// Only the vault creates the last directory component, with exact private permissions.
+    #[test]
+    fn state_directory_creation_and_reopen_reject_aliases_and_special_bits() {
+        let (dir, key) = fixture();
+        let state = dir.path().join("state");
+        drop(Vault::open(&state, &key).unwrap());
+        assert_eq!(disk::metadata(&state).unwrap().mode() & 0o7777, 0o700);
+        let alias = dir.path().join("alias");
+        symlink(&state, &alias).unwrap();
+        assert!(Vault::open(&alias, &key).is_err());
+        disk::set_permissions(&state, Permissions::from_mode(0o1700)).unwrap();
+        assert!(Vault::open(&state, &key).is_err());
     }
 
     /// Refuse unsafe permissions, aliases and wrongly sized keys.

@@ -11,9 +11,10 @@
 
 use serde_json::{Value, json};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::SocketAddr;
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -135,11 +136,60 @@ impl Fixture {
         self.server = Some(server);
     }
 
-    /// Restarts with the same key and state, a fresh socket and the selected owner UID.
-    fn restart(&mut self, owner_uid: u32) {
+    /// Stops the server, reaps it and removes its socket so readiness can be checked again.
+    fn stop(&mut self) {
         drop(self.server.take());
-        self.socket = self.root.path().join("s2");
+        match fs::remove_file(&self.socket) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => panic!("cannot remove fixture socket ({error})"),
+        }
+    }
+
+    /// Restarts using the current fixture files and the selected owner UID.
+    fn restart(&mut self, owner_uid: u32) {
+        self.stop();
         self.serve(owner_uid);
+    }
+
+    /// Exchanges one JSON frame with the isolated daemon, with a deadline on socket I/O.
+    fn wire(&self, request: &Value) -> Value {
+        let op = request["op"].as_str().unwrap();
+        let mut socket = UnixStream::connect(&self.socket).unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(TIMEOUT)).unwrap();
+        serde_json::to_writer(&mut socket, request).unwrap();
+        socket.write_all(b"\n").unwrap();
+        let _ = socket.shutdown(Shutdown::Write);
+        let mut frame = Vec::new();
+        BufReader::new(socket)
+            .take(1024 * 1024)
+            .read_until(b'\n', &mut frame)
+            .unwrap();
+        assert!(frame.last() == Some(&b'\n'), "missing {op} reply frame");
+        assert_no_canaries(&frame);
+        serde_json::from_slice(&frame).unwrap_or_else(|_| panic!("invalid {op} reply"))
+    }
+
+    /// Returns wire success data without printing the reply on failure.
+    fn wire_data(&self, request: &Value) -> Value {
+        let mut reply = self.wire(request);
+        let fields = reply.as_object_mut().unwrap();
+        assert!(
+            fields.len() == 2 && fields.remove("ok") == Some(json!(true)),
+            "{} failed",
+            request["op"]
+        );
+        fields.remove("data").unwrap()
+    }
+
+    /// Checks the exact wire error envelope without printing its payload.
+    fn wire_refuses(&self, request: &Value, code: &str) {
+        assert!(
+            self.wire(request) == json!({"ok":false,"error":code}),
+            "{} did not return {code}",
+            request["op"]
+        );
     }
 
     /// Captures CLI output in private files so large writes cannot fill a fixture pipe.
@@ -544,4 +594,239 @@ fn cli_refuses_expired_credential() {
         thread::sleep(Duration::from_millis(25));
     }
     fixture.refuses_run("QA_EXPIRES", "expired");
+}
+
+/// Returns an owner session from a fixture activation or unlock without logging it.
+fn vault_session(fixture: &Fixture, request: &Value) -> String {
+    let data = fixture.wire_data(request);
+    let session = data["session"].as_str().unwrap();
+    assert!(
+        data.as_object().unwrap().len() == 1
+            && session.len() == 64
+            && session
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid vault session response"
+    );
+    session.to_owned()
+}
+
+/// Builds a synthetic activation request with independent passkey and recovery material.
+fn vault_activation() -> Value {
+    json!({"op":"vault_activate","id":"a1".repeat(32),"key":"b2".repeat(32),"recovery":"c3".repeat(32)})
+}
+
+/// Builds a vault unlock request for a synthetic wrapping key.
+fn vault_unlock(key: &str) -> Value {
+    json!({"op":"vault_unlock","key":key})
+}
+
+/// Builds the Hub wrapper for an existing list request.
+fn hub_list(session: Option<&str>) -> Value {
+    json!({"op":"hub","session":session,"request":{"op":"list"}})
+}
+
+/// Verifies exact vault status without exposing unexpected reply fields.
+fn assert_vault_status(fixture: &Fixture, mode: &str, locked: bool) {
+    assert!(
+        fixture.wire_data(&json!({"op":"vault_status"})) == json!({"mode":mode,"locked":locked}),
+        "incorrect vault status or unexpected fields"
+    );
+}
+
+/// Verifies a session mutation returns the fixed acknowledgement.
+fn assert_vault_done(fixture: &Fixture, request: &Value) {
+    assert!(
+        fixture.wire_data(request) == json!({"done":true}),
+        "{} did not acknowledge completion",
+        request["op"]
+    );
+}
+
+/// Migrates populated legacy state, then checks access through both clients across restarts.
+#[test]
+fn vault_migration_preserves_credentials_and_disables_legacy_bootstrap() {
+    let mut fixture = Fixture::start();
+    let uid = fixture.uid;
+    let legacy_key_path = fixture.root.path().join("key");
+    let legacy_key = fs::read(&legacy_key_path).unwrap();
+    fixture.data(
+        &[
+            "put",
+            "QA_TRUSTED",
+            "--mode",
+            "trusted",
+            "--uid",
+            &uid.to_string(),
+        ],
+        Some(ORIGINAL),
+    );
+    let revision = fixture.data(&["list"], None)[0]["revision"]
+        .as_u64()
+        .unwrap();
+    fixture.data(
+        &["rotate", "QA_TRUSTED", "--revision", &revision.to_string()],
+        Some(ROTATED),
+    );
+    let legacy_list = fixture.data(&["list"], None);
+    assert_eq!(legacy_list[0]["uids"], json!([uid]));
+    assert!(legacy_list[0]["revision"].as_u64().unwrap() > revision);
+    assert_vault_status(&fixture, "legacy", false);
+    assert_eq!(fixture.wire_data(&hub_list(None)), legacy_list);
+
+    let activation = vault_activation();
+    let mut invalid_setup = activation.clone();
+    invalid_setup["recovery"] = activation["key"].clone();
+    let refusal = fixture.wire(&invalid_setup);
+    assert!(
+        refusal == json!({"ok":false,"error":"invalid_request"})
+            || refusal == json!({"ok":false,"error":"conflict"}),
+        "activation accepted duplicate material or returned an unexpected error"
+    );
+    assert_vault_status(&fixture, "legacy", false);
+    assert_eq!(fixture.wire_data(&hub_list(None)), legacy_list);
+    fixture.assert_trusted_value(ROTATED);
+
+    let session = vault_session(&fixture, &activation);
+    assert_vault_status(&fixture, "passkey", false);
+    fixture.wire_refuses(&hub_list(None), "forbidden");
+    fixture.wire_refuses(&activation, "conflict");
+    assert_eq!(fixture.wire_data(&hub_list(Some(&session))), legacy_list);
+    fixture.wire_refuses(
+        &json!({"op":"hub","session":session,"request":{"op":"env","name":"QA_TRUSTED"}}),
+        "invalid_request",
+    );
+    fixture.assert_trusted_value(ROTATED);
+
+    // Restore the exact synthetic legacy key if activation removed it.
+    fixture.stop();
+    OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&legacy_key_path)
+        .unwrap()
+        .write_all(&legacy_key)
+        .unwrap();
+    fixture.serve(uid);
+    assert_vault_status(&fixture, "passkey", true);
+    fixture.refuses_run("QA_TRUSTED", "unavailable");
+    fixture.wire_refuses(&hub_list(None), "forbidden");
+    fixture.wire_refuses(&vault_unlock(&"5a".repeat(32)), "forbidden");
+
+    fixture.stop();
+    fs::remove_file(legacy_key_path).unwrap();
+    fixture.serve(uid);
+    assert_vault_status(&fixture, "passkey", true);
+    fixture.refuses_run("QA_TRUSTED", "unavailable");
+    let current = vault_session(&fixture, &vault_unlock(activation["key"].as_str().unwrap()));
+    fixture.wire_refuses(&hub_list(Some(&session)), "forbidden");
+    assert_eq!(fixture.wire_data(&hub_list(Some(&current))), legacy_list);
+    fixture.assert_trusted_value(ROTATED);
+    assert!(assert_state_ciphertext(&fixture.root.path().join("state")) > 0);
+}
+
+/// Checks passkey and recovery changes, and the lifetime of sessions using each operation.
+#[test]
+fn vault_key_and_session_lifecycle() {
+    let mut fixture = Fixture::start();
+    let activation = vault_activation();
+    let first_id = activation["id"].as_str().unwrap();
+    let first_key = activation["key"].as_str().unwrap();
+    let old_recovery = activation["recovery"].as_str().unwrap();
+    let second_id = "d4".repeat(32);
+    let second_key = "e5".repeat(32);
+    let new_recovery = "f6".repeat(32);
+
+    let first = vault_session(&fixture, &activation);
+    let keys = |session: &str| json!({"op":"vault_keys","session":session});
+    let remove = |id: &str| json!({"op":"vault_remove","session":first,"id":id});
+    assert_eq!(fixture.wire_data(&keys(&first)), json!({"ids":[first_id]}));
+    fixture.wire_refuses(&remove(first_id), "conflict");
+    fixture.wire_refuses(&vault_unlock(&"17".repeat(32)), "forbidden");
+
+    let add = json!({"op":"vault_add","session":first,"id":second_id,"key":second_key});
+    assert_vault_done(&fixture, &add);
+    fixture.wire_refuses(&add, "conflict");
+    let listed = fixture.wire_data(&keys(&first));
+    let ids = listed["ids"].as_array().unwrap();
+    assert!(ids.len() == 2 && ids.contains(&json!(first_id)) && ids.contains(&json!(second_id)));
+    let second = vault_session(&fixture, &vault_unlock(&second_key));
+    assert!(first != second, "unlock reused an active session");
+
+    assert_vault_done(&fixture, &remove(first_id));
+    fixture.wire_refuses(&keys(&second), "forbidden");
+    fixture.wire_refuses(&vault_unlock(first_key), "forbidden");
+    assert_eq!(fixture.wire_data(&keys(&first)), json!({"ids":[second_id]}));
+
+    let recovery_session = vault_session(&fixture, &vault_unlock(old_recovery));
+    assert_vault_done(
+        &fixture,
+        &json!({"op":"vault_recovery","session":first,"recovery":new_recovery}),
+    );
+    fixture.wire_refuses(&keys(&recovery_session), "forbidden");
+    fixture.wire_refuses(&vault_unlock(old_recovery), "forbidden");
+    let recovery_session = vault_session(&fixture, &vault_unlock(&new_recovery));
+    assert_vault_done(
+        &fixture,
+        &json!({"op":"vault_logout","session":recovery_session}),
+    );
+    fixture.wire_refuses(&keys(&recovery_session), "forbidden");
+    assert_eq!(fixture.wire_data(&keys(&first)), json!({"ids":[second_id]}));
+
+    let second = vault_session(&fixture, &vault_unlock(&second_key));
+    assert_vault_done(&fixture, &json!({"op":"vault_lock","session":first}));
+    assert_vault_status(&fixture, "passkey", true);
+    fixture.refuses(&["list"], None, "unavailable");
+    let current = vault_session(&fixture, &vault_unlock(&new_recovery));
+    fixture.wire_refuses(&keys(&first), "forbidden");
+    fixture.wire_refuses(&keys(&second), "forbidden");
+    assert_eq!(
+        fixture.wire_data(&keys(&current)),
+        json!({"ids":[second_id]})
+    );
+
+    fixture.restart(fixture.uid);
+    fixture.wire_refuses(&vault_unlock(old_recovery), "forbidden");
+    fixture.wire_refuses(&vault_unlock(first_key), "forbidden");
+    let current = vault_session(&fixture, &vault_unlock(&new_recovery));
+    assert_eq!(
+        fixture.wire_data(&keys(&current)),
+        json!({"ids":[second_id]})
+    );
+}
+
+/// Changes the configured owner to exercise denial by kernel UID without elevated test privileges.
+#[test]
+fn vault_admin_requires_owner_peer_uid() {
+    let mut fixture = Fixture::start();
+    let activation = vault_activation();
+    let other_uid = u32::from(fixture.uid == 0);
+
+    fixture.restart(other_uid);
+    fixture.wire_refuses(&activation, "forbidden");
+    fixture.wire_refuses(&hub_list(None), "forbidden");
+
+    fixture.restart(fixture.uid);
+    fixture.data(
+        &[
+            "put",
+            "QA_TRUSTED",
+            "--mode",
+            "trusted",
+            "--uid",
+            &fixture.uid.to_string(),
+        ],
+        Some(ORIGINAL),
+    );
+    let session = vault_session(&fixture, &activation);
+    fixture.restart(other_uid);
+    fixture.refuses_run("QA_TRUSTED", "unavailable");
+    fixture.wire_refuses(&json!({"op":"vault_status"}), "forbidden");
+    fixture.wire_refuses(
+        &vault_unlock(activation["key"].as_str().unwrap()),
+        "forbidden",
+    );
+    fixture.wire_refuses(&json!({"op":"vault_keys","session":session}), "forbidden");
 }

@@ -15,12 +15,30 @@ key gives the actual value to an eligible process through the CLI runner, and
 that process, its subprocesses or the account running it can disclose it.
 Restrict grants to accounts you trust with the access each key confers.
 
-Protect the service's state and master key, and control access to backups.
-Compromise of the service UID, the trusted host administrator or both halves of
-a backup is outside the confidentiality boundary. Hub administration adds a
-separate owner-token boundary. Keep the token file private and use it only in
-the trusted Hub session. Treat the loopback proxy token as a temporary
-credential with the authority to use its protected key.
+Protect vault backups and their matching unlock material. A retained legacy
+backup and its master key can expose credentials from before conversion. A
+converted backup can still be unlocked with material valid when it was taken.
+Store recovery material securely off-host and separately from vault backups.
+
+Online passkey removal and recovery replacement leave the v2 data key in
+place. An old v2 header and its then-valid passkey-derived key or recovery
+secret can expose any later snapshot an attacker obtains that uses the same
+data key. Protect all copies and retire obsolete ones according to your
+retention policy. Respond to compromise with a fresh vault data key,
+passkey re-enrollment, new recovery material and rotation of affected upstream
+credentials.
+
+Passkey mode protects encrypted state at rest. Unlock sends secret PRF-derived
+wrapping material or the recovery secret through private same-origin HTTPS
+and the local socket. Use only a trusted Hub origin and serving host. Software
+serving the page can capture unlock material, and compromise of the service
+UID or trusted host administrator is outside the confidentiality boundary.
+An open vault serves eligible local callers under the existing UID grants.
+Global lock blocks new access, but cannot undo disclosure or upstream effects.
+
+Keep the legacy Hub token file private and use the token only in a trusted
+Hub session. Treat the loopback proxy token as a temporary credential with
+the authority to use its protected key.
 
 Report security issues privately to the repository owner. Describe the affected
 entry point, required account or permission, and observed impact using fixtures.
