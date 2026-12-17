@@ -2,8 +2,9 @@
 
 One binary provides the Linux secret service, its CLI clients and a stdio MCP
 adapter. The service runs under a dedicated Unix UID and owns the persistent
-state and master key. The CLI and MCP adapters connect to its Unix socket.
-Hub 0.4.54 can optionally provide a same-origin owner administration adapter.
+vault state. The CLI and MCP adapters connect to its Unix socket.
+Hub 0.4.56 provides a same-origin owner administration adapter for setup and
+ongoing administration.
 
 ## Authorization
 
@@ -105,22 +106,27 @@ UI and transport. All operations below require the configured owner peer UID
 on the Unix socket. The existing direct CLI and agent operations retain their
 UID checks while the vault is open.
 
-In legacy mode, the service opens the vault with the legacy master key file.
-Activation atomically converts `vault.bin` to `agent-secrets/v2` with one synced
-rename. It re-encrypts the vault with a fresh random 32-byte data key using the
-existing vault encryption. Passkeys and recovery independently wrap that key
-in authenticated slots. No clear data key is saved, and refused setup leaves
-the legacy vault intact. A v2 vault starts locked and ignores the legacy
-master key file even if present. The configured `--key-file` path may be
-missing in v2.
-A failed reply after the rename can leave activation committed. Keep the
+On a clean state directory, omitting `--key-file` starts the service in
+uninitialized mode, locked across restarts and without vault keys on disk.
+In legacy mode, the service opens the vault with its matching master key file.
+Startup fails closed for legacy state with a missing or invalid key and for
+incomplete or corrupt existing vault state. Explicit `--key-file` retains legacy startup
+behavior. A v2 vault ignores that argument and starts locked.
+
+Setup writes `vault.bin` atomically in `agent-secrets/v2` format, using the
+same activation path as legacy conversion. It encrypts the vault with a fresh
+random 32-byte data key and saves only authenticated passkey and recovery
+wrappers for that key. Conversion preserves legacy entries and grants, and
+refused setup leaves legacy state intact. Passkey mode rejects reinitialization.
+A failed reply after the rename can leave setup committed. Keep the
 recovery secret and check `vault_status` before deciding how to proceed.
 
 Hub uses same-origin HTTPS `POST /api/v1/secrets` with
 `Content-Type: application/json`, the existing origin protections, and
 `Cache-Control: no-store` on replies. The header `X-Secrets-Token` carries
-either the legacy static token or the daemon-generated opaque passkey session.
-Keys, IDs, tokens and sessions are 64 lowercase hex characters. Passkey IDs
+the setup ticket, legacy static token or daemon-generated opaque passkey
+session, depending on the operation. Keys, IDs, tickets, tokens and sessions
+are 64 lowercase hex characters. Passkey IDs
 are SHA-256 hashes of the WebAuthn credential's raw ID.
 
 Unlock requires possession of secret wrapping material. Hub requires a
@@ -135,7 +141,9 @@ no WebAuthn public keys and performs no server-side assertion signature check.
 
 | HTTP `op` | Additional body fields | Required header | Success `data` |
 | --- | --- | --- | --- |
-| `vault_status` | None | None | `{"mode":"legacy"\|"passkey","locked":boolean}` |
+| `vault_status` | None | None | `{"mode":"uninitialized"\|"legacy"\|"passkey","locked":boolean}` |
+| `vault_pair` | `code` (16 lowercase hex characters) | None | `{"ticket":string,"expires_in":900}` |
+| `vault_setup` | `id`, `key`, `recovery` (all distinct and nonzero) | Setup ticket | `{"session":string}` |
 | `vault_unlock` | `key` (PRF-derived key or recovery secret) | None | `{"session":string}` |
 | `vault_activate` | `id`, `key`, `recovery` (all distinct and nonzero) | Legacy token | `{"session":string}` |
 | `vault_keys` | None | Session | `{"ids":string[]}` (passkey IDs only) |
@@ -145,7 +153,17 @@ no WebAuthn public keys and performs no server-side assertion signature check.
 | `vault_logout` | None | Session | `{"done":true}` |
 | `vault_lock` | None | Session | `{"done":true}` |
 
-Activation is legacy-only. Once activated, the static token grants no
+The local owner-only `vault_init` operation takes no additional fields and
+returns `{"code":string,"expires_in":600}` to the interactive CLI. It is
+absent from public GET, HTTP POST, the `hub` wrapper and MCP. The service
+generates the code and ticket with OS cryptographic randomness and retains
+only hashes in memory. Pairing and setup check and consume proofs under the
+vault lock. The code is single-use, expires after 10 minutes and is
+invalidated after five wrong attempts. The 15-minute, single-use ticket
+authorizes only setup in uninitialized or legacy mode. Reissuing a code or
+restarting the service invalidates outstanding codes and tickets.
+
+Activation with a static token is legacy-only. Once activated, the static token grants no
 access. Sessions last at most 12 hours. Logout revokes the tab's session.
 Lock revokes all sessions and locks the daemon against new agent access.
 Lock can race a protected request already in flight. The caller can receive
@@ -155,8 +173,10 @@ retrying.
 Passkey removal and recovery replacement revoke other sessions. The vault
 supports up to eight passkeys and requires at least one.
 
-Hub forwards the first three operations with the HTTP body unchanged. It
-adds a top-level `session` from the header to the remaining vault operations.
+Hub forwards `vault_status`, `vault_pair`, `vault_unlock` and `vault_activate`
+with the body unchanged. It adds a top-level `ticket` from the header to
+`vault_setup`, and a top-level `session` to the session-authenticated vault
+operations.
 For `list`, `audit`, `put`, `grant`, `rotate` and `revoke`, Hub sends
 `{"op":"hub","session":string|null,"request":object}`, with the original
 wire request as `request`. Hub sends null only after verifying the legacy
@@ -170,11 +190,14 @@ Missing or malformed owner proof, or a legacy token that fails Hub
 verification, returns HTTP 401 with `unauthorized`. An otherwise well-formed
 proof that the daemon denies on the `hub` wrapper returns HTTP 403.
 Unavailable integration returns HTTP 503 with `unavailable`.
-The daemon returns `forbidden` for invalid keys or sessions,
+The daemon returns `forbidden` for invalid keys, sessions or invalid or
+expired pairing proofs,
 `invalid_request` for malformed requests, `conflict` for duplicates, wrong
 mode or removal of the last passkey, and `unavailable` for ordinary agent
 operations while locked. Keep credentials and session headers out of logs,
 errors, arguments and URLs. If browser storage is permitted, Hub keeps the
 verified legacy token in the tab's `sessionStorage` in legacy mode and stores
-only the opaque session there in passkey mode. PRF and recovery bytes must
-stay transient. Never replay a mutation automatically.
+only the opaque session there in passkey mode. Hub normalizes the entered
+code to lowercase and strips whitespace and hyphens before sending it. Keep
+codes, tickets, PRF and recovery bytes transient and out of browser storage.
+Never replay a mutation automatically.

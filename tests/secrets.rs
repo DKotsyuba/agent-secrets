@@ -15,6 +15,7 @@ use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -44,11 +45,17 @@ struct Fixture {
     root: tempfile::TempDir,
     socket: PathBuf,
     uid: u32,
+    use_key_file: bool,
 }
 
 impl Fixture {
     /// Builds private state and a synthetic master key beneath the configured test root.
     fn start() -> Self {
+        Self::start_in_mode(true)
+    }
+
+    /// Starts with the legacy key fixture only when explicitly requested.
+    fn start_in_mode(use_key_file: bool) -> Self {
         let uid = rustix::process::geteuid().as_raw();
         let base = std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP")
             .map_or_else(std::env::temp_dir, PathBuf::from);
@@ -75,20 +82,23 @@ impl Fixture {
             .mode(0o700)
             .create(root.path().join("state"))
             .unwrap();
-        OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(root.path().join("key"))
-            .unwrap()
-            .write_all(&[0x5a; 32])
-            .unwrap();
+        if use_key_file {
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(root.path().join("key"))
+                .unwrap()
+                .write_all(&[0x5a; 32])
+                .unwrap();
+        }
 
         let mut fixture = Self {
             server: None,
             socket: root.path().join("s"),
             root,
             uid,
+            use_key_file,
         };
         fixture.serve(uid);
         fixture
@@ -100,16 +110,19 @@ impl Fixture {
             SocketAddr::from_pathname(&self.socket).is_ok(),
             "set AGENT_RUN_TEST_SOCKET_TMP to a shorter protected path"
         );
+        let mut command = Command::new(BIN);
+        command
+            .env_clear()
+            .arg("serve")
+            .arg("--socket")
+            .arg(&self.socket)
+            .arg("--state-dir")
+            .arg(self.root.path().join("state"));
+        if self.use_key_file {
+            command.arg("--key-file").arg(self.root.path().join("key"));
+        }
         let mut server = Process(
-            Command::new(BIN)
-                .env_clear()
-                .arg("serve")
-                .arg("--socket")
-                .arg(&self.socket)
-                .arg("--state-dir")
-                .arg(self.root.path().join("state"))
-                .arg("--key-file")
-                .arg(self.root.path().join("key"))
+            command
                 .args(["--owner-uid", &owner_uid.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -196,22 +209,26 @@ impl Fixture {
     fn call(&self, args: &[&str], input: Option<&str>) -> Output {
         let mut stdout_file = tempfile::tempfile_in(self.root.path()).unwrap();
         let mut stderr_file = tempfile::tempfile_in(self.root.path()).unwrap();
-        let mut process = Process(
-            Command::new(BIN)
-                .env_clear()
-                .env("AGENT_SECRETS_SOCKET", &self.socket)
-                .env("AGENT_SECRETS_SERVER_UID", self.uid.to_string())
-                .args(args)
-                .stdin(if input.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(stdout_file.try_clone().unwrap())
-                .stderr(stderr_file.try_clone().unwrap())
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = Command::new(BIN);
+        command
+            .env_clear()
+            .env("AGENT_SECRETS_SOCKET", &self.socket)
+            .env("AGENT_SECRETS_SERVER_UID", self.uid.to_string())
+            .args(args)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(stdout_file.try_clone().unwrap())
+            .stderr(stderr_file.try_clone().unwrap());
+        if args == ["init"] {
+            // SAFETY: setsid is async-signal-safe and removes any inherited controlling terminal.
+            unsafe {
+                command.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
+            }
+        }
+        let mut process = Process(command.spawn().unwrap());
         if let Some(input) = input {
             process
                 .0
@@ -807,6 +824,9 @@ fn vault_admin_requires_owner_peer_uid() {
     fixture.restart(other_uid);
     fixture.wire_refuses(&activation, "forbidden");
     fixture.wire_refuses(&hub_list(None), "forbidden");
+    fixture.wire_refuses(&json!({"op":"vault_init"}), "forbidden");
+    fixture.wire_refuses(&pair_request("0123456789abcdef"), "forbidden");
+    fixture.wire_refuses(&setup_request(&"ab".repeat(32)), "forbidden");
 
     fixture.restart(fixture.uid);
     fixture.data(
@@ -829,4 +849,232 @@ fn vault_admin_requires_owner_peer_uid() {
         "forbidden",
     );
     fixture.wire_refuses(&json!({"op":"vault_keys","session":session}), "forbidden");
+}
+
+/// Returns an ephemeral proof after checking its complete wire shape and lifetime.
+fn pairing_proof(data: &Value, name: &str, len: usize, expires_in: u32) -> String {
+    let proof = data[name].as_str().unwrap();
+    assert!(
+        data.as_object().unwrap().len() == 2
+            && data["expires_in"] == expires_in
+            && proof.len() == len
+            && proof
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid {name} response"
+    );
+    proof.to_owned()
+}
+
+/// Issues a fresh owner code through the top-level wire operation.
+fn issue_code(fixture: &Fixture) -> String {
+    pairing_proof(
+        &fixture.wire_data(&json!({"op":"vault_init"})),
+        "code",
+        16,
+        600,
+    )
+}
+
+/// Builds the request to redeem a canonical owner code.
+fn pair_request(code: &str) -> Value {
+    json!({"op":"vault_pair","code":code})
+}
+
+/// Changes one digit while retaining the canonical wire format.
+fn wrong_code(code: &str) -> String {
+    let first = if code.starts_with('0') { '1' } else { '0' };
+    format!("{first}{}", &code[1..])
+}
+
+/// Redeems a code for a temporary setup-only ticket.
+fn redeem_code(fixture: &Fixture, code: &str) -> String {
+    pairing_proof(&fixture.wire_data(&pair_request(code)), "ticket", 64, 900)
+}
+
+/// Builds a ticket-authorized setup request using the existing synthetic wrapping material.
+fn setup_request(ticket: &str) -> Value {
+    let mut setup = vault_activation();
+    setup["op"] = json!("vault_setup");
+    setup["ticket"] = json!(ticket);
+    setup
+}
+
+/// Starts cold twice with no key file and uses recovery to open the resulting sealed vault.
+#[test]
+fn vault_first_setup_survives_restart_without_a_key_file() {
+    let mut fixture = Fixture::start_in_mode(false);
+    let state = fixture.root.path().join("state");
+    for restart in [false, true] {
+        if restart {
+            fixture.restart(fixture.uid);
+        }
+        assert_vault_status(&fixture, "uninitialized", true);
+        fixture.refuses(&["list"], None, "unavailable");
+        fixture.refuses_run("QA_TRUSTED", "unavailable");
+        fixture.wire_refuses(&hub_list(None), "forbidden");
+        fixture.wire_refuses(&vault_activation(), "conflict");
+        assert!(
+            !state.join("vault.bin").exists(),
+            "vault created before setup"
+        );
+    }
+
+    let code = issue_code(&fixture);
+    let ticket = redeem_code(&fixture, &code);
+    let setup = setup_request(&ticket);
+    fixture.wire_refuses(&hub_list(Some(&ticket)), "forbidden");
+    fixture.wire_refuses(
+        &json!({"op":"hub","session":null,"request":setup}),
+        "invalid_request",
+    );
+    let mut alias = setup.clone();
+    alias.as_object_mut().unwrap().remove("ticket");
+    alias["session"] = json!(ticket);
+    fixture.wire_refuses(&alias, "invalid_request");
+    fixture.refuses(&["list"], None, "unavailable");
+    let session = vault_session(&fixture, &setup);
+    assert_vault_status(&fixture, "passkey", false);
+    assert_eq!(fixture.wire_data(&hub_list(Some(&session))), json!([]));
+    fixture.wire_refuses(&json!({"op":"vault_init"}), "conflict");
+    fixture.wire_refuses(&setup, "conflict");
+
+    fixture.restart(fixture.uid);
+    assert_vault_status(&fixture, "passkey", true);
+    fixture.refuses(&["list"], None, "unavailable");
+    fixture.wire_refuses(&hub_list(Some(&session)), "forbidden");
+    let recovery = setup["recovery"].as_str().unwrap();
+    let recovered = vault_session(&fixture, &vault_unlock(recovery));
+    let ids = fixture.wire_data(&json!({"op":"vault_keys","session":recovered}));
+    assert!(
+        ids == json!({"ids":[setup["id"]]}),
+        "recovery changed passkey slots"
+    );
+    assert_eq!(fixture.wire_data(&hub_list(Some(&recovered))), json!([]));
+
+    assert!(!fixture.root.path().join("key").exists());
+    assert!(
+        fs::read(state.join("vault.bin"))
+            .unwrap()
+            .starts_with(b"agent-secrets/v2"),
+        "setup did not persist a v2 envelope"
+    );
+    for entry in fs::read_dir(state).unwrap() {
+        let entry = entry.unwrap();
+        assert!(
+            matches!(entry.file_name().to_str(), Some("vault.bin" | "vault.lock")),
+            "unexpected persistent setup file"
+        );
+        let bytes = fs::read(entry.path()).unwrap();
+        for proof in [&code, &ticket, &session] {
+            assert!(
+                !bytes
+                    .windows(proof.len())
+                    .any(|window| window == proof.as_bytes()),
+                "setup proof persisted"
+            );
+        }
+        for (field, raw) in [("key", [0xb2; 32]), ("recovery", [0xc3; 32])] {
+            let hex = setup[field].as_str().unwrap().as_bytes();
+            assert!(
+                !bytes.windows(raw.len()).any(|window| window == raw)
+                    && !bytes.windows(hex.len()).any(|window| window == hex),
+                "plaintext wrapping material persisted"
+            );
+        }
+    }
+}
+
+/// Exercises retry limits and the revocation of outstanding codes and tickets.
+#[test]
+fn vault_pairing_proofs_are_ephemeral_and_single_use() {
+    let mut fixture = Fixture::start_in_mode(false);
+    fixture.wire_refuses(
+        &json!({"op":"hub","session":null,"request":{"op":"vault_init"}}),
+        "invalid_request",
+    );
+    fixture.wire_refuses(&pair_request("not-hex"), "invalid_request");
+    let code = issue_code(&fixture);
+    for _ in 0..4 {
+        fixture.wire_refuses(&pair_request(&wrong_code(&code)), "forbidden");
+    }
+    let _ = redeem_code(&fixture, &code);
+
+    let code = issue_code(&fixture);
+    for _ in 0..5 {
+        fixture.wire_refuses(&pair_request(&wrong_code(&code)), "forbidden");
+    }
+    fixture.wire_refuses(&pair_request(&code), "forbidden");
+
+    let stale_code = issue_code(&fixture);
+    let code = issue_code(&fixture);
+    fixture.wire_refuses(&pair_request(&stale_code), "forbidden");
+    let ticket = redeem_code(&fixture, &code);
+    fixture.wire_refuses(&pair_request(&code), "forbidden");
+    let code = issue_code(&fixture);
+    fixture.wire_refuses(&setup_request(&ticket), "forbidden");
+
+    fixture.restart(fixture.uid);
+    assert_vault_status(&fixture, "uninitialized", true);
+    fixture.wire_refuses(&pair_request(&code), "forbidden");
+    let ticket = redeem_code(&fixture, &issue_code(&fixture));
+    fixture.restart(fixture.uid);
+    fixture.wire_refuses(&setup_request(&ticket), "forbidden");
+}
+
+/// Verifies ticket-based conversion preserves a legacy grant and its trusted value.
+#[test]
+fn vault_pairing_migrates_existing_legacy_state() {
+    let mut fixture = Fixture::start();
+    fixture.data(
+        &[
+            "put",
+            "QA_TRUSTED",
+            "--mode",
+            "trusted",
+            "--uid",
+            &fixture.uid.to_string(),
+        ],
+        Some(ORIGINAL),
+    );
+    let before = fixture.data(&["list"], None);
+    assert_eq!(before[0]["uids"], json!([fixture.uid]));
+    let ticket = redeem_code(&fixture, &issue_code(&fixture));
+    let setup = setup_request(&ticket);
+    let session = vault_session(&fixture, &setup);
+    assert_eq!(fixture.wire_data(&hub_list(Some(&session))), before);
+    fixture.assert_trusted_value(ORIGINAL);
+
+    fixture.use_key_file = false;
+    fixture.restart(fixture.uid);
+    assert_vault_status(&fixture, "passkey", true);
+    let unlocked = vault_session(&fixture, &vault_unlock(setup["key"].as_str().unwrap()));
+    assert_eq!(fixture.wire_data(&hub_list(Some(&unlocked))), before);
+    fixture.assert_trusted_value(ORIGINAL);
+    assert!(assert_state_ciphertext(&fixture.root.path().join("state")) > 0);
+}
+
+/// Checks that init refuses a detached invocation and neither captured stream contains a code.
+#[test]
+fn vault_init_cli_never_prints_a_code_without_a_terminal() {
+    let fixture = Fixture::start_in_mode(false);
+    let output = fixture.call(&["init"], None);
+    assert!(
+        !output.status.success(),
+        "detached init unexpectedly succeeded"
+    );
+    for stream in [&output.stdout, &output.stderr] {
+        let text = std::str::from_utf8(stream).unwrap();
+        for token in text.split(|c: char| !c.is_ascii_hexdigit() && c != '-') {
+            let token = token.trim_matches('-');
+            assert!(
+                token.len() != 16 || token.contains('-'),
+                "init printed a raw code"
+            );
+            assert!(
+                token.len() != 19 || !token.split('-').all(|group| group.len() == 4),
+                "init printed a grouped code"
+            );
+        }
+    }
 }

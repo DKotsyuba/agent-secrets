@@ -7,6 +7,14 @@ grants for agent access. Socket filesystem permissions limit who can reach the
 service. Processes sharing a Linux UID act as one principal across all project
 labels. Software running as the owner can administer the service.
 
+Fresh service startup leaves the vault uninitialized and locked. The daemon
+issues setup codes only to the configured owner UID over the Unix socket.
+Run `agent-secrets init` in a private interactive terminal and use the code
+only in your trusted HTTPS Hub. Hub transports pairing and setup requests.
+Agent Secrets enforces code and ticket expiry, single use and setup scope.
+Keep both proofs out of logs, URLs, agent transcripts and browser storage.
+Once setup succeeds, the passkey vault starts locked after every restart.
+
 A protected key gives an eligible caller the power to use the approved HTTPS
 endpoint. The approved upstream sees the bearer credential and request and must
 be trusted with both. It also controls the returned data. An eligible caller

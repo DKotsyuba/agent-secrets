@@ -62,6 +62,7 @@ struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
+/// Local service, interactive owner commands and constrained agent clients.
 #[derive(Subcommand)]
 enum Commands {
     /// Serve the vault under its dedicated Unix account.
@@ -70,11 +71,14 @@ enum Commands {
         socket: PathBuf,
         #[arg(long)]
         state_dir: PathBuf,
+        /// Supply the existing master key for legacy storage. Omit for new passkey setup.
         #[arg(long)]
-        key_file: PathBuf,
+        key_file: Option<PathBuf>,
         #[arg(long)]
         owner_uid: u32,
     },
+    /// Show a one-use code on the owner's terminal for passkey setup in Hub.
+    Init,
     /// List metadata visible to the calling Unix account.
     List,
     /// Read the owner-only audit log.
@@ -281,6 +285,38 @@ fn finish_cli(result: Result<(), &'static str>) -> ExitCode {
     }
 }
 
+/// Issue only with terminal stderr and show only a validated, grouped code.
+/// A failed exchange can still replace an earlier code, so never retry here.
+async fn init() -> Result<(), &'static str> {
+    if !io::stderr().is_terminal() {
+        return Err("Run agent-secrets init in an interactive terminal with the service running.");
+    }
+    let mut reply = client::call(json!({"op":"vault_init"})).await.map_err(|code| match code {
+        "conflict" => "Passkey access is already configured. Open Secrets in Hub to unlock.",
+        "forbidden" => "Run agent-secrets init as the configured owner.",
+        _ => "Agent Secrets is unavailable. Check that the service is installed and running, and verify the socket and server UID.",
+    })?;
+    let Some(Value::String(code)) = reply.get_mut("code").map(Value::take) else {
+        return Err("Invalid setup reply.");
+    };
+    let code = Zeroizing::new(code);
+    if !vault::valid_code(&code)
+        || reply["expires_in"] != 600
+        || reply.as_object().is_none_or(|fields| fields.len() != 2)
+    {
+        return Err("Invalid setup reply.");
+    }
+    let mut terminal = io::stderr().lock();
+    if !terminal.is_terminal() {
+        return Err("Run agent-secrets init in an interactive terminal.");
+    }
+    writeln!(
+        terminal,
+        "Open Secrets in Hub and enter this one-use code within 10 minutes:\n{}-{}-{}-{}\nSave the recovery secret and register your passkey.",
+        &code[..4], &code[4..8], &code[8..12], &code[12..],
+    ).map_err(|_| "Could not display the setup code. Run agent-secrets init again.")
+}
+
 /// Read limited noninteractive input and clear its buffer on drop.
 /// A terminal is accepted as empty input only when no body is required.
 fn read_stdin(limit: usize, allow_terminal: bool) -> Result<Zeroizing<Vec<u8>>, &'static str> {
@@ -407,7 +443,8 @@ async fn main() -> ExitCode {
             state_dir,
             key_file,
             owner_uid,
-        } => finish_cli(daemon::serve(&socket, &state_dir, &key_file, owner_uid).await),
+        } => finish_cli(daemon::serve(&socket, &state_dir, key_file.as_deref(), owner_uid).await),
+        Commands::Init => finish_cli(init().await),
         Commands::List => service_cli(Ok(json!({"op":"list"}))).await,
         Commands::Audit => service_cli(Ok(json!({"op":"audit"}))).await,
         Commands::Put {

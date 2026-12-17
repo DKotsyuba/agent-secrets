@@ -14,7 +14,9 @@ Provider requests can incur costs or change upstream state. If a call's effect
 is uncertain, reconcile it before replaying the request.
 
 An unavailable key may require owner action. Give the owner the key name and
-requested use without requesting any value or unlock token. Grant changes
+requested use without requesting any value, setup code, ticket or unlock
+proof. The configured owner runs `agent-secrets init` privately and completes
+setup in their trusted Hub. Grant changes
 and other owner operations are unavailable over MCP. Trusted values are
 available through the permitted CLI runner and can be copied by the command
 or its descendants. Use that runner only when the user explicitly authorizes

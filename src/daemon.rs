@@ -30,7 +30,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     proxy,
-    vault::{Vault, hub_request, valid_hex},
+    vault::{Vault, hub_request, valid_code, valid_hex},
 };
 
 const MAX_LINE: usize = 1024 * 1024;
@@ -42,11 +42,12 @@ const MAX_REVISION: u64 = (1 << 53) - 1;
 type Code = &'static str;
 type SharedVault = Arc<Mutex<Vault>>;
 
-/// Opens the private vault before publishing its socket and bounds concurrent connections.
+/// Pin the private state before publishing the socket. Only legacy vaults
+/// require a key file. Limit the number of simultaneous clients in all modes.
 pub(crate) async fn serve(
     socket: &Path,
     state_dir: &Path,
-    key_file: &Path,
+    key_file: Option<&Path>,
     owner_uid: u32,
 ) -> Result<(), Code> {
     let service_uid = rustix::process::geteuid().as_raw();
@@ -195,7 +196,9 @@ async fn read_request(reader: impl AsyncRead + Unpin) -> Result<Value, Code> {
 
 /// Clear owned proofs and credentials, including IDs rejected for aliasing a secret.
 fn clear_sensitive(value: &mut Value) {
-    for field in ["id", "key", "recovery", "session", "value"] {
+    for field in [
+        "code", "ticket", "id", "key", "recovery", "session", "value",
+    ] {
         if let Some(Value::String(secret)) = value.get_mut(field) {
             secret.zeroize();
         }
@@ -245,9 +248,10 @@ impl<'de> Deserialize<'de> for RequestObject {
 fn validate_request(req: &Value) -> Result<(), Code> {
     let fields = req.as_object().ok_or("invalid_request")?;
     let expected: &[&str] = match req["op"].as_str() {
-        Some("list" | "audit") => &[],
+        Some("list" | "audit" | "vault_status" | "vault_init") => &[],
         Some("hub") => &["session", "request"],
-        Some("vault_status") => &[],
+        Some("vault_pair") => &["code"],
+        Some("vault_setup") => &["ticket", "id", "key", "recovery"],
         Some("vault_unlock") => &["key"],
         Some("vault_activate") => &["id", "key", "recovery"],
         Some("vault_keys" | "vault_logout" | "vault_lock") => &["session"],
@@ -275,7 +279,10 @@ fn validate_request(req: &Value) -> Result<(), Code> {
     if fields.len() != expected.len() + 1 || expected.iter().any(|key| !fields.contains_key(*key)) {
         return Err("invalid_request");
     }
-    for name in ["session", "id", "key", "recovery"] {
+    if fields.contains_key("code") && !req["code"].as_str().is_some_and(valid_code) {
+        return Err("invalid_request");
+    }
+    for name in ["session", "ticket", "id", "key", "recovery"] {
         if let Some(value) = fields.get(name) {
             if name == "session" && req["op"] == "hub" && value.is_null() {
                 continue;

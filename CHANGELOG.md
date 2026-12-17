@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.1.3
+
+### Added
+
+- Fresh vault setup with Agent Hub 0.4.56 using an owner-only terminal code
+  from `agent-secrets init` and a short-lived, single-use setup ticket. The
+  same flow converts a legacy vault while preserving its entries and grants.
+
+### Changed
+
+- The example service starts a fresh vault uninitialized and locked without
+  `--key-file`. Legacy installations keep their existing key configuration
+  until conversion to passkey mode.
+
 ## 0.1.2
 
 ### Added

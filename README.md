@@ -18,9 +18,22 @@ A project label organizes keys. Linux UIDs determine who can use them, so agents
 sharing a UID share the same access across projects. An allowed protected request
 can still spend money, consume quotas or change upstream state.
 
+## Install and set up
+
+For a fresh Linux installation, have the host administrator install the
+binary and configure the service, owner UID and trusted socket. The service
+starts locked and uninitialized without vault key files. As the configured
+owner, run `agent-secrets init` in a private interactive terminal, enter the
+one-time code in your trusted Agent Hub, and enroll a passkey and recovery
+secret. Fresh setup uses Agent Secrets 0.1.3 and Agent Hub 0.4.56.
+Follow the [service setup and owner walkthrough](docs/operations.md#service-setup).
+For an existing legacy vault, follow the
+[upgrade procedure](docs/operations.md#upgrade-a-legacy-vault) before editing
+the installed unit.
+
 ## CLI example
 
-After [provisioning the service](docs/operations.md#service-setup), run
+After setting up and opening the vault, run
 `agent-secrets list` to see accessible metadata. The CLI and MCP use the
 system socket and configured service UID by default. This owner example creates
 a key and grants it to the example UID `2001`. Before supplying a credential,
@@ -44,11 +57,6 @@ printf '%s\n' '{"dry_run":true}' | agent-secrets request EXAMPLE_API
 Use [the CLI reference](docs/operations.md#cli) for rotation, grant changes,
 revocation, trusted commands and the loopback proxy. For MCP registration and
 optional Hub administration, follow the [operator guide](docs/operations.md).
-
-Agent Secrets 0.1.2 with Agent Hub 0.4.54 supports a vault that starts locked
-and unlocks with a WebAuthn PRF-capable passkey or a recovery secret. Back up
-legacy state before activating, retire older Hub instances, and protect the
-recovery secret off-host. See the [activation and recovery procedure](docs/operations.md#activate-and-recover-a-passkey-vault).
 
 ## MCP tools
 

@@ -1,12 +1,12 @@
 //! Service-owned, authenticated storage. Only the daemon supplies caller identity.
-//! Each operation opens the current snapshot under the lifetime lock. Plaintext
+//! Each data operation opens the current snapshot under the lifetime lock. Plaintext
 //! entries are dropped after the operation, including on a failed replacement.
 
 mod control;
 mod envelope;
 
-use control::Mode;
-pub(crate) use control::{hub_request, valid_hex};
+use control::{Mode, Pairing};
+pub(crate) use control::{hub_request, valid_code, valid_hex};
 use envelope::Key;
 use rustix::fs::{self, AtFlags, CWD, OFlags, ResolveFlags};
 use serde::{Deserialize, Serialize};
@@ -311,9 +311,15 @@ fn open_path(dir: impl AsFd, path: &Path, flags: OFlags) -> io::Result<File> {
     .into())
 }
 
-/// Check the opened inode, including ownership, permissions and alias count.
+/// Open an existing private file without following symlinks.
 fn private_file(dir: impl AsFd, path: &Path, flags: OFlags) -> io::Result<File> {
     let file = open_path(dir, path, flags)?;
+    check_private(&file)?;
+    Ok(file)
+}
+
+/// Check the opened inode, including ownership, permissions and alias count.
+fn check_private(file: &File) -> io::Result<()> {
     let meta = file.metadata()?;
     if !meta.is_file()
         || meta.uid() != rustix::process::geteuid().as_raw()
@@ -322,7 +328,23 @@ fn private_file(dir: impl AsFd, path: &Path, flags: OFlags) -> io::Result<File> 
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(file)
+    Ok(())
+}
+
+/// Check that a name still refers to the pinned inode without following links.
+fn same_file(dir: &File, path: &Path, file: &File) -> io::Result<bool> {
+    let current = fs::statat(dir, path, AtFlags::SYMLINK_NOFOLLOW)?;
+    let created = file.metadata()?;
+    Ok(current.st_dev == created.dev() && current.st_ino == created.ino())
+}
+
+/// Remove only a file we created, under the exclusive directory lock.
+fn discard(dir: &File, path: &Path, file: &File) -> io::Result<()> {
+    if same_file(dir, path, file)? {
+        fs::unlinkat(dir, path, AtFlags::empty())?;
+        dir.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Pin a service-owned 0700 directory, creating only the final component.
@@ -360,60 +382,94 @@ fn legacy_key(path: &Path) -> Result<Key, &'static str> {
     Ok(raw)
 }
 
-/// Exclusive owner of the pinned directory and persistent lock, even while sealed.
+/// A keyless first start requires a completely empty pinned directory. Even an
+/// orphaned temporary file could indicate an interrupted write or lost vault.
+fn require_empty(dir: &File) -> Result<(), &'static str> {
+    for entry in fs::Dir::read_from(dir).map_err(unavailable)? {
+        if !matches!(
+            entry.map_err(unavailable)?.file_name().to_bytes(),
+            b"." | b".."
+        ) {
+            return Err(UNAVAILABLE);
+        }
+    }
+    Ok(())
+}
+
+/// Require an empty 0600 marker so the service can reopen it read-write after restart.
+fn lock_file(lock: &File) -> io::Result<()> {
+    check_private(lock)?;
+    fs2::FileExt::try_lock_exclusive(lock)?;
+    let meta = lock.metadata()?;
+    if meta.mode() & 0o7777 != 0o600 || meta.len() != 0 {
+        return Err(io::Error::other(UNAVAILABLE));
+    }
+    Ok(())
+}
+
+/// Durably mark a synced first snapshot before publishing it. Roll back only
+/// our own marker when the staged inode proves the rename did not commit.
+fn publish_first(dir: &File, path: &Path, staged: &File) -> io::Result<File> {
+    let marker = Path::new(LOCK);
+    let lock = open_path(dir, marker, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL)?;
+    let publish = || -> io::Result<()> {
+        lock_file(&lock)?;
+        lock.sync_all()?;
+        dir.sync_all()?;
+        fs::renameat_with(dir, path, dir, DATA, fs::RenameFlags::NOREPLACE)?;
+        Ok(())
+    };
+    if let Err(error) = publish() {
+        if same_file(dir, path, staged)? {
+            discard(dir, marker, &lock)?;
+        }
+        return Err(error);
+    }
+    Ok(lock)
+}
+
+/// Exclusive owner of the directory and, once initialized, the persistent lock.
 pub(crate) struct Vault {
     dir: File,
-    _lock: File,
+    lock: Option<File>,
     mode: Mode,
+    pairing: Option<Pairing>,
 }
 
 impl Vault {
-    /// Authenticate legacy data or start locked with v2. A surviving lock file
-    /// prevents initializing over lost data. Validate a first-time key before
-    /// creating that marker so a setup error remains retryable.
-    pub(crate) fn open(state_dir: &Path, key_file: &Path) -> Result<Self, &'static str> {
+    /// Lock the directory even before the first setup, leaving it empty across
+    /// restarts. A supplied legacy key is required for v1 and ignored for v2.
+    pub(crate) fn open(state_dir: &Path, key_file: Option<&Path>) -> Result<Self, &'static str> {
         let dir = directory(state_dir).map_err(unavailable)?;
-        let initial = match fs::statat(&dir, DATA, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(rustix::io::Errno::NOENT) => Some(legacy_key(key_file)?),
-            Err(_) => return Err(UNAVAILABLE),
-            Ok(_) => None,
-        };
-        let lock_path = Path::new(LOCK);
-        let (lock, fresh) = match private_file(
-            &dir,
-            lock_path,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
-        ) {
-            Ok(file) => (file, true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (
-                private_file(&dir, lock_path, OFlags::RDWR).map_err(unavailable)?,
-                false,
-            ),
-            Err(_) => return Err(UNAVAILABLE),
-        };
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(unavailable)?;
-        if lock.metadata().map_err(unavailable)?.len() != 0 {
-            return Err(UNAVAILABLE);
-        }
+        fs2::FileExt::try_lock_exclusive(&dir).map_err(unavailable)?;
         let mut vault = Self {
             dir,
-            _lock: lock,
-            mode: Mode::Locked,
+            lock: None,
+            mode: Mode::Uninitialized,
+            pairing: None,
         };
-        match private_file(&vault.dir, Path::new(DATA), OFlags::RDONLY) {
-            Ok(file) => {
-                let mut bytes = Self::read_file(file)?;
-                if bytes.starts_with(b"agent-secrets/") {
-                    envelope::Slots::parse(&bytes)?;
+        match fs::statat(&vault.dir, DATA, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => {
+                if let Some(path) = key_file {
+                    vault.commit(Mode::Legacy(legacy_key(path)?), &State::default())?;
                 } else {
-                    let key = legacy_key(key_file)?;
-                    envelope::decrypt(&key, &[], &mut bytes)?;
-                    vault.mode = Mode::Legacy(key);
+                    require_empty(&vault.dir)?;
                 }
             }
-            Err(e) if fresh && e.kind() == io::ErrorKind::NotFound => {
-                vault.mode = Mode::Legacy(initial.ok_or(UNAVAILABLE)?);
-                vault.save(&State::default())?
+            Ok(_) => {
+                let lock =
+                    open_path(&vault.dir, Path::new(LOCK), OFlags::RDWR).map_err(unavailable)?;
+                lock_file(&lock).map_err(unavailable)?;
+                vault.lock = Some(lock);
+                let mut bytes = vault.read()?;
+                vault.mode = if bytes.starts_with(b"agent-secrets/") {
+                    envelope::Slots::parse(&bytes)?;
+                    Mode::Locked
+                } else {
+                    let key = legacy_key(key_file.ok_or(UNAVAILABLE)?)?;
+                    envelope::decrypt(&key, &[], &mut bytes)?;
+                    Mode::Legacy(key)
+                };
             }
             Err(_) => return Err(UNAVAILABLE),
         }
@@ -446,22 +502,26 @@ impl Vault {
     }
 
     /// Seal and durably replace a snapshot under the current key.
-    fn save(&self, state: &State) -> Result<(), &'static str> {
-        self.replace(&self.mode, state).map_err(unavailable)?;
+    fn save(&mut self, state: &State) -> Result<(), &'static str> {
+        Self::replace(&self.dir, &mut self.lock, &self.mode, state).map_err(unavailable)?;
         self.dir.sync_all().map_err(unavailable)
     }
 
     /// The rename commits the change. Retire old proofs immediately, even
     /// if the subsequent directory sync reports uncertain crash durability.
     fn commit(&mut self, mode: Mode, state: &State) -> Result<(), &'static str> {
-        self.replace(&mode, state).map_err(unavailable)?;
+        if matches!(self.mode, Mode::Uninitialized) && matches!(mode, Mode::Open { .. }) {
+            require_empty(&self.dir)?;
+        }
+        Self::replace(&self.dir, &mut self.lock, &mode, state).map_err(unavailable)?;
         self.mode = mode;
+        self.pairing = None;
         self.dir.sync_all().map_err(unavailable)
     }
 
-    /// Seal before touching disk. Sync the temporary file before renaming in
-    /// the pinned directory. The caller must sync the directory after success.
-    fn replace(&self, mode: &Mode, state: &State) -> io::Result<()> {
+    /// Stage and sync ciphertext before acquiring the first marker or replacing
+    /// a snapshot. The caller must sync the directory after a successful rename.
+    fn replace(dir: &File, lock: &mut Option<File>, mode: &Mode, state: &State) -> io::Result<()> {
         let (key, header) = mode.encryption().map_err(io::Error::other)?;
         let (nonce, ciphertext) =
             envelope::encrypt(key, &header, state).map_err(io::Error::other)?;
@@ -470,21 +530,28 @@ impl Vault {
         }
         let temp = format!(".vault-{nonce:02x?}");
         let path = Path::new(&temp);
-        let mut file = private_file(
-            &self.dir,
-            path,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-        )?;
+        let mut file = open_path(dir, path, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
         let mut write = || -> io::Result<()> {
+            check_private(&file)?;
             file.write_all(&header)?;
             file.write_all(&nonce)?;
             file.write_all(&ciphertext)?;
             file.sync_all()?;
-            fs::renameat(&self.dir, path, &self.dir, DATA)?;
+            if let Some(marker) = lock {
+                // Refuse to commit a snapshot that could not be reopened after
+                // marker loss, substitution or damage, including during migration.
+                if !same_file(dir, Path::new(LOCK), marker)? {
+                    return Err(io::Error::other(UNAVAILABLE));
+                }
+                lock_file(marker)?;
+                fs::renameat(dir, path, dir, DATA)?;
+            } else {
+                *lock = Some(publish_first(dir, path, &file)?);
+            }
             Ok(())
         };
         if let Err(e) = write() {
-            fs::unlinkat(&self.dir, path, AtFlags::empty())?;
+            discard(dir, path, &file)?;
             return Err(e);
         }
         Ok(())
@@ -651,7 +718,7 @@ mod tests {
     #[test]
     fn access_is_per_key_and_mode() {
         let (dir, key) = fixture();
-        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         let list = json!({"op":"list"});
         let env = json!({"op":"env", "name":"SERVICE_TOKEN"});
         assert_eq!(vault.apply(42, false, &put()), Err(FORBIDDEN));
@@ -725,7 +792,7 @@ mod tests {
     #[test]
     fn protected_tokens_must_be_visible_ascii() {
         let (dir, key) = fixture();
-        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         let bad = [
             " padded",
             "padded ",
@@ -778,7 +845,7 @@ mod tests {
     #[test]
     fn mutations_require_the_current_revision() {
         let (dir, key) = fixture();
-        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         vault.apply(1, true, &put()).unwrap();
         let name = "SERVICE_TOKEN";
         let grant = json!({"op":"grant","name":name,"revision":1,"uids":[43]});
@@ -808,7 +875,7 @@ mod tests {
         vault.apply(1, true, &revoke).unwrap();
         assert_eq!(vault.authorize(1, true, name).err(), Some("not_found"));
         drop(vault);
-        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         vault.apply(1, true, &put()).unwrap();
         for request in [&grant, &rotate, &revoke] {
             assert_eq!(vault.apply(1, true, request), Err("conflict"));
@@ -823,7 +890,7 @@ mod tests {
     #[test]
     fn malformed_fields_are_never_projected_or_audited() {
         let (dir, key) = fixture();
-        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         for (key, bad) in [
             ("name", json!("bad")),
             ("name", json!("A".repeat(65))),
@@ -890,7 +957,7 @@ mod tests {
     #[test]
     fn audit_is_bounded_and_contains_only_event_metadata() {
         let (dir, key) = fixture();
-        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         let mut state = State::default();
         for uid in 0..=200 {
             state.record(123, uid, "list", "", true);
@@ -907,7 +974,7 @@ mod tests {
         vault.record_request(42, "SERVICE_TOKEN", false).unwrap();
         vault.record_request(43, "invalid-canary", false).unwrap();
         drop(vault);
-        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
         assert_eq!(audit.as_array().unwrap().len(), MAX_AUDIT);
         assert!(audit[0]["name"].is_null());
@@ -926,10 +993,10 @@ mod tests {
     fn encrypted_storage_rejects_reentry_wrong_keys_and_damage() {
         let (dir, key) = fixture();
         let state_dir = dir.path().join("state");
-        let mut vault = Vault::open(&state_dir, &key).unwrap();
+        let mut vault = Vault::open(&state_dir, Some(&key)).unwrap();
         let path = state_dir.join(DATA);
         vault.apply(1, true, &put()).unwrap();
-        assert!(Vault::open(&state_dir, &key).is_err());
+        assert!(Vault::open(&state_dir, Some(&key)).is_err());
         let mut bytes = disk::read(&path).unwrap();
         assert!(
             !bytes
@@ -944,9 +1011,9 @@ mod tests {
         );
         drop(vault);
         disk::write(&key, [18; 32]).unwrap();
-        assert!(Vault::open(&state_dir, &key).is_err());
+        assert!(Vault::open(&state_dir, Some(&key)).is_err());
         disk::write(&key, [17; 32]).unwrap();
-        let mut vault = Vault::open(&state_dir, &key).unwrap();
+        let mut vault = Vault::open(&state_dir, Some(&key)).unwrap();
         bytes[aead::NONCE_LEN] ^= 1;
         disk::write(&path, &bytes).unwrap();
         assert_eq!(
@@ -955,19 +1022,135 @@ mod tests {
         );
         assert_eq!(vault.apply(1, true, &put()), Err(UNAVAILABLE));
         drop(vault);
-        assert!(Vault::open(&state_dir, &key).is_err());
+        assert!(Vault::open(&state_dir, Some(&key)).is_err());
         assert_eq!(disk::read(&path).unwrap(), bytes);
         disk::write(&path, [0; 8]).unwrap();
-        assert!(Vault::open(&state_dir, &key).is_err());
+        assert!(Vault::open(&state_dir, Some(&key)).is_err());
         disk::remove_file(&path).unwrap();
-        assert!(Vault::open(&state_dir, &key).is_err());
+        assert!(Vault::open(&state_dir, Some(&key)).is_err());
+    }
+
+    /// Only a still-empty directory may transition directly to passkey storage.
+    #[test]
+    fn bootstrap_pins_empty_directory_and_rechecks_at_commit() {
+        let (dir, master) = fixture();
+        let state = dir.path().join("state");
+        let vault = Vault::open(&state, None).unwrap();
+        assert!(Vault::open(&state, None).is_err());
+        assert!(Vault::open(&state, Some(&master)).is_err());
+        drop(vault);
+        assert_eq!(disk::read_dir(&state).unwrap().count(), 0);
+        let mut vault = Vault::open(&state, None).unwrap();
+        let mut call = |req: Value| vault.apply(1, true, &req);
+        let challenge = call(json!({"op":"vault_init"})).unwrap();
+        let proof = call(json!({"op":"vault_pair","code":challenge["code"]})).unwrap();
+        let path = state.join(DATA);
+        symlink(&master, &path).unwrap();
+        let setup = json!({"op":"vault_setup","ticket":proof["ticket"],
+            "id":"01".repeat(32),"key":"02".repeat(32),"recovery":"03".repeat(32)});
+        assert_eq!(call(setup).err(), Some(UNAVAILABLE));
+        assert!(path.is_symlink());
+        assert!(!state.join(LOCK).exists());
+        drop(vault);
+        assert!(Vault::open(&state, None).is_err());
+    }
+
+    /// Simulate a destination appearing after the freshness check. The failed
+    /// rename must preserve it and release both staging files for a clean retry.
+    #[test]
+    fn failed_first_rename_allows_retry_and_restart() {
+        let (dir, master) = fixture();
+        let state = dir.path().join("state");
+        let data = state.join(DATA);
+        let mut vault = Vault::open(&state, None).unwrap();
+        disk::write(&data, b"occupied").unwrap();
+        let mode = Mode::Legacy(legacy_key(&master).unwrap());
+        let error =
+            Vault::replace(&vault.dir, &mut vault.lock, &mode, &State::default()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(vault.lock.is_none());
+        assert_eq!(disk::read_dir(&state).unwrap().count(), 1);
+        assert_eq!(disk::read(&data).unwrap(), b"occupied");
+        disk::remove_file(&data).unwrap();
+        drop(vault);
+        let mut vault = Vault::open(&state, None).unwrap();
+        let mut call = |req: Value| vault.apply(1, true, &req);
+        let challenge = call(json!({"op":"vault_init"})).unwrap();
+        let proof = call(json!({"op":"vault_pair","code":challenge["code"]})).unwrap();
+        call(json!({"op":"vault_setup","ticket":proof["ticket"],
+            "id":"01".repeat(32),"key":"02".repeat(32),"recovery":"03".repeat(32)}))
+        .unwrap();
+        drop(vault);
+        let mut vault = Vault::open(&state, None).unwrap();
+        assert!(matches!(vault.mode, Mode::Locked));
+        vault
+            .apply(1, true, &json!({"op":"vault_unlock","key":"03".repeat(32)}))
+            .unwrap();
+    }
+
+    /// Neither a partial first write nor a missing legacy key permits reinitialization.
+    #[test]
+    fn missing_key_or_partial_state_never_bootstraps() {
+        let (dir, master) = fixture();
+        let state = dir.path().join("state");
+        drop(Vault::open(&state, Some(&master)).unwrap());
+        assert!(Vault::open(&state, None).is_err());
+        let data = state.join(DATA);
+        let snapshot = disk::read(&data).unwrap();
+        disk::remove_file(&data).unwrap();
+        assert!(Vault::open(&state, None).is_err());
+        assert!(Vault::open(&state, Some(&master)).is_err());
+        disk::remove_file(state.join(LOCK)).unwrap();
+        disk::write(state.join(".vault-interrupted"), &snapshot).unwrap();
+        assert!(Vault::open(&state, None).is_err());
+        disk::rename(state.join(".vault-interrupted"), &data).unwrap();
+        disk::set_permissions(&data, Permissions::from_mode(0o600)).unwrap();
+        assert!(Vault::open(&state, Some(&master)).is_err());
+        assert!(!state.join(LOCK).exists());
+        assert_eq!(disk::read(data).unwrap(), snapshot);
+    }
+
+    /// Migration requires the original marker to remain writable across restart.
+    #[test]
+    fn migration_requires_original_lock() {
+        let (dir, master) = fixture();
+        let mut vault = Vault::open(dir.path(), Some(&master)).unwrap();
+        let marker = dir.path().join(LOCK);
+        let moved = dir.path().join("moved");
+        let data = dir.path().join(DATA);
+        let legacy = disk::read(&data).unwrap();
+        let activate = json!({"op":"vault_activate","id":"01".repeat(32),
+            "key":"02".repeat(32),"recovery":"03".repeat(32)});
+        disk::rename(&marker, &moved).unwrap();
+        assert_eq!(vault.apply(1, true, &activate).err(), Some(UNAVAILABLE));
+        File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&marker)
+            .unwrap();
+        assert_eq!(vault.apply(1, true, &activate).err(), Some(UNAVAILABLE));
+        assert_eq!(disk::read(&data).unwrap(), legacy);
+        assert!(matches!(vault.mode, Mode::Legacy(_)));
+        disk::rename(moved, &marker).unwrap();
+        disk::set_permissions(&marker, Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(vault.apply(1, true, &activate).err(), Some(UNAVAILABLE));
+        assert_eq!(disk::read(&data).unwrap(), legacy);
+        assert!(matches!(vault.mode, Mode::Legacy(_)));
+        disk::set_permissions(&marker, Permissions::from_mode(0o600)).unwrap();
+        vault.apply(1, true, &activate).unwrap();
+        drop(vault);
+        assert!(matches!(
+            Vault::open(dir.path(), None).unwrap().mode,
+            Mode::Locked
+        ));
     }
 
     /// Migrate real grants, check both proof modes and exercise lock without restart.
     #[test]
     fn migration_preserves_grants_and_retires_legacy_authority() {
         let (dir, master) = fixture();
-        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&master)).unwrap();
         let mut hub = json!({"op":"hub","session":null,"request":put()});
         assert_eq!(vault.apply(42, false, &hub), Err(FORBIDDEN));
         vault.apply(1, true, &hub).unwrap();
@@ -1007,7 +1190,7 @@ mod tests {
         let lock = json!({"op":"vault_lock","session":second["session"]});
         assert_eq!(vault.apply(42, false, &lock), Err(FORBIDDEN));
         vault.apply(1, true, &lock).unwrap();
-        assert!(Vault::open(dir.path(), &master).is_err());
+        assert!(Vault::open(dir.path(), Some(&master)).is_err());
         assert_eq!(
             vault.authorize(42, false, "SERVICE_TOKEN").err(),
             Some(UNAVAILABLE)
@@ -1026,7 +1209,7 @@ mod tests {
     #[test]
     fn enrollment_rejects_live_sessions_without_changing_slots() {
         let (dir, master) = fixture();
-        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&master)).unwrap();
         let mut call = |req: Value| vault.apply(1, true, &req);
         let id = "01".repeat(32);
         let setup =
@@ -1064,7 +1247,7 @@ mod tests {
     #[test]
     fn slot_changes_require_distinct_material_and_revoke_old_proofs() {
         let (dir, master) = fixture();
-        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&master)).unwrap();
         let mut call = |req: Value| vault.apply(1, true, &req);
         let session = call(json!({"op":"vault_activate","id":"01".repeat(32),"key":"02".repeat(32),"recovery":"03".repeat(32)})).unwrap()["session"].take();
         let unlock = |key: &str| json!({"op":"vault_unlock","key":key.repeat(32)});
@@ -1115,7 +1298,7 @@ mod tests {
     #[test]
     fn locked_start_checks_header_and_authenticates_all_slots_on_unlock() {
         let (dir, master) = fixture();
-        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&master)).unwrap();
         vault.apply(1, true, &json!({"op":"vault_activate","id":"01".repeat(32),"key":"02".repeat(32),"recovery":"03".repeat(32)})).unwrap();
         let path = dir.path().join(DATA);
         let bytes = disk::read(&path).unwrap();
@@ -1124,10 +1307,10 @@ mod tests {
         let mut damaged = bytes.clone();
         damaged[b"agent-secrets/v".len()] = b'9';
         disk::write(&path, damaged).unwrap();
-        assert!(Vault::open(dir.path(), &master).is_err());
+        assert!(Vault::open(dir.path(), Some(&master)).is_err());
         disk::remove_file(&master).unwrap();
         disk::write(&path, &bytes).unwrap();
-        let mut vault = Vault::open(dir.path(), &master).unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&master)).unwrap();
         let unlock = json!({"op":"vault_unlock","key":"03".repeat(32)});
         for index in [header.len() - 1, bytes.len() - 1] {
             let mut damaged = bytes.clone();
@@ -1147,13 +1330,13 @@ mod tests {
     fn state_directory_creation_and_reopen_reject_aliases_and_special_bits() {
         let (dir, key) = fixture();
         let state = dir.path().join("state");
-        drop(Vault::open(&state, &key).unwrap());
+        drop(Vault::open(&state, Some(&key)).unwrap());
         assert_eq!(disk::metadata(&state).unwrap().mode() & 0o7777, 0o700);
         let alias = dir.path().join("alias");
         symlink(&state, &alias).unwrap();
-        assert!(Vault::open(&alias, &key).is_err());
+        assert!(Vault::open(&alias, Some(&key)).is_err());
         disk::set_permissions(&state, Permissions::from_mode(0o1700)).unwrap();
-        assert!(Vault::open(&state, &key).is_err());
+        assert!(Vault::open(&state, Some(&key)).is_err());
     }
 
     /// Refuse unsafe permissions, aliases and wrongly sized keys.
@@ -1162,24 +1345,24 @@ mod tests {
         let (dir, key) = fixture();
         for len in [31, 33] {
             disk::write(&key, vec![17; len]).unwrap();
-            assert!(Vault::open(dir.path(), &key).is_err());
+            assert!(Vault::open(dir.path(), Some(&key)).is_err());
         }
         disk::write(&key, [17; 32]).unwrap();
         disk::set_permissions(&key, Permissions::from_mode(0o640)).unwrap();
-        assert!(Vault::open(dir.path(), &key).is_err());
+        assert!(Vault::open(dir.path(), Some(&key)).is_err());
         disk::set_permissions(&key, Permissions::from_mode(0o600)).unwrap();
         disk::set_permissions(dir.path(), Permissions::from_mode(0o750)).unwrap();
-        assert!(Vault::open(dir.path(), &key).is_err());
+        assert!(Vault::open(dir.path(), Some(&key)).is_err());
         disk::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
         let alias = dir.path().join("alias");
         symlink(&key, &alias).unwrap();
-        assert!(Vault::open(dir.path(), &alias).is_err());
-        drop(Vault::open(dir.path(), &key).unwrap());
+        assert!(Vault::open(dir.path(), Some(&alias)).is_err());
+        drop(Vault::open(dir.path(), Some(&key)).unwrap());
         let data = dir.path().join(DATA);
         disk::set_permissions(&data, Permissions::from_mode(0o644)).unwrap();
-        assert!(Vault::open(dir.path(), &key).is_err());
+        assert!(Vault::open(dir.path(), Some(&key)).is_err());
         disk::set_permissions(&data, Permissions::from_mode(0o600)).unwrap();
         disk::hard_link(&data, dir.path().join("extra")).unwrap();
-        assert!(Vault::open(dir.path(), &key).is_err());
+        assert!(Vault::open(dir.path(), Some(&key)).is_err());
     }
 }
