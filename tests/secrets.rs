@@ -25,8 +25,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_agent-secrets");
 const ORIGINAL: &str = "qa-before-rotation-4bfc6e5f";
 const ROTATED: &str = "qa-after-rotation-07c4ad5b";
 const PROTECTED: &str = "qa-protected-41dfeb9e";
-// Only exercised with a non-null GET body, which must be refused before upstream I/O.
-const URL: &str = "https://api.example.com/qa";
+const LEGACY_URL: &str = "https://example.invalid/legacy";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Owns a child so timeouts and test failures still terminate and reap it.
@@ -230,13 +229,10 @@ impl Fixture {
         }
         let mut process = Process(command.spawn().unwrap());
         if let Some(input) = input {
-            process
-                .0
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
+            let result = process.0.stdin.take().unwrap().write_all(input.as_bytes());
+            if let Err(error) = result {
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            }
         }
         let deadline = Instant::now() + TIMEOUT;
         let status = loop {
@@ -336,7 +332,7 @@ impl Fixture {
 fn cli_run_masks_all_supplied_values_on_both_streams() {
     let fixture = Fixture::start();
     for (name, value) in [("QA_TRUSTED", ORIGINAL), ("QA_SECOND", ROTATED)] {
-        fixture.data(&["put", name, "--mode", "trusted"], Some(value));
+        fixture.data(&["put", name], Some(value));
     }
 
     let script = r#"
@@ -408,7 +404,7 @@ fn assert_state_ciphertext(path: &Path) -> usize {
 
 /// Fails without printing the offending bytes if any credential canary is present.
 fn assert_no_canaries(bytes: &[u8]) {
-    for value in [ORIGINAL, ROTATED, PROTECTED] {
+    for value in [ORIGINAL, ROTATED, PROTECTED, LEGACY_URL] {
         assert!(
             !bytes
                 .windows(value.len())
@@ -426,7 +422,7 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-/// Exercises the credential lifecycle and the separation between protected requests and env access.
+/// Exercises the trusted credential lifecycle, auditing and restart persistence.
 #[test]
 fn cli_credential_lifecycle() {
     let mut fixture = Fixture::start();
@@ -438,8 +434,6 @@ fn cli_credential_lifecycle() {
         "QA fixture",
         "--project",
         "test-project",
-        "--mode",
-        "trusted",
     ];
     assert_eq!(
         fixture.data(&put, Some(ORIGINAL)),
@@ -458,30 +452,6 @@ fn cli_credential_lifecycle() {
         }])
     );
     fixture.assert_trusted_value(ORIGINAL);
-    fixture.refuses(&["request", "QA_TRUSTED"], None, "forbidden");
-
-    assert_eq!(
-        fixture.data(
-            &[
-                "put",
-                "QA_PROTECTED",
-                "--mode",
-                "protected",
-                "--url",
-                URL,
-                "--method",
-                "GET"
-            ],
-            Some(PROTECTED)
-        ),
-        json!({"name":"QA_PROTECTED"})
-    );
-    fixture.refuses(
-        &["request", "QA_PROTECTED"],
-        Some(r#"{"unexpected":true}"#),
-        "invalid_request",
-    );
-    fixture.refuses_run("QA_PROTECTED", "forbidden");
     assert!(assert_state_ciphertext(&fixture.root.path().join("state")) > 0);
 
     let stale_revision = first_revision.to_string();
@@ -548,9 +518,207 @@ fn cli_credential_lifecycle() {
         json!({"name":"QA_TRUSTED"})
     );
     fixture.refuses_run("QA_TRUSTED", "not_found");
-    let list = fixture.data(&["list"], None);
-    assert_eq!(list.as_array().unwrap().len(), 1);
-    assert_eq!(list[0]["name"], "QA_PROTECTED");
+    assert_eq!(fixture.data(&["list"], None), json!([]));
+}
+
+/// Rejects removed commands and options while keeping the explicit trusted CLI alias.
+#[test]
+fn cli_rejects_removed_endpoint_surface() {
+    let fixture = Fixture::start();
+    fixture.data(&["put", "QA_TRUSTED", "--mode", "trusted"], Some(ORIGINAL));
+    fixture.assert_trusted_value(ORIGINAL);
+
+    for args in [
+        &[
+            "put",
+            "QA_NEW",
+            "--mode",
+            "protected",
+            "--url",
+            LEGACY_URL,
+            "--method",
+            "POST",
+        ][..],
+        &["put", "QA_NEW", "--mode", "protected"],
+        &["put", "QA_NEW", "--url", LEGACY_URL],
+        &["put", "QA_NEW", "--method", "POST"],
+    ] {
+        fixture.refuses(args, Some(ROTATED), "invalid_request");
+    }
+    for args in [&["request", "QA_TRUSTED"], &["proxy", "QA_TRUSTED"]] {
+        fixture.refuses(args, None, "invalid_request");
+    }
+
+    let put_help = fixture.call(&["put", "--help"], None);
+    assert!(put_help.status.success());
+    let put_help = std::str::from_utf8(&put_help.stdout).unwrap();
+    for option in ["--url", "--method"] {
+        assert!(!put_help.contains(option));
+    }
+
+    let help = fixture.call(&["--help"], None);
+    assert!(help.status.success());
+    let help = std::str::from_utf8(&help.stdout).unwrap();
+    for command in ["request", "proxy"] {
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(command))
+        );
+    }
+}
+
+/// Checks socket put compatibility and rejects obsolete operations and invalid fields.
+#[test]
+fn socket_rejects_removed_endpoint_surface() {
+    let fixture = Fixture::start();
+    let put = json!({
+        "op":"put", "name":"QA_TRUSTED", "description":"", "project":null,
+        "mode":"trusted", "uids":[], "expires_at":null, "value":ORIGINAL
+    });
+    for (field, value) in [
+        ("mode", json!("protected")),
+        ("mode", Value::Null),
+        ("url", json!(LEGACY_URL)),
+        ("method", json!("POST")),
+        ("unexpected", Value::Null),
+    ] {
+        let mut invalid = put.clone();
+        invalid[field] = value;
+        if invalid["mode"] == "protected" {
+            invalid["url"] = json!(LEGACY_URL);
+            invalid["method"] = json!("POST");
+        }
+        fixture.wire_refuses(&invalid, "invalid_request");
+    }
+    let mut missing_mode = put.clone();
+    missing_mode.as_object_mut().unwrap().remove("mode");
+    fixture.wire_refuses(&missing_mode, "invalid_request");
+    assert_eq!(fixture.wire_data(&put), json!({"name":"QA_TRUSTED"}));
+    let mut with_null_endpoint = put;
+    with_null_endpoint["name"] = json!("QA_COMPAT");
+    with_null_endpoint["url"] = Value::Null;
+    with_null_endpoint["method"] = Value::Null;
+    assert_eq!(
+        fixture.wire_data(&with_null_endpoint),
+        json!({"name":"QA_COMPAT"})
+    );
+
+    let request = json!({"op":"request","name":"QA_TRUSTED","body":null});
+    fixture.wire_refuses(&request, "invalid_request");
+    fixture.wire_refuses(
+        &json!({"op":"hub","session":null,"request":request}),
+        "invalid_request",
+    );
+    let audit = fixture.data(&["audit"], None);
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["op"] != "request")
+    );
+}
+
+/// Replaces the initialized empty snapshot with an authenticated v1 test snapshot.
+fn seed_legacy_protected(fixture: &mut Fixture, historical_request: &Value) {
+    use ring::{
+        aead,
+        rand::{SecureRandom, SystemRandom},
+    };
+
+    fixture.stop();
+    let mut snapshot = serde_json::to_vec(&json!({
+        "revision":1,
+        "entries":[{
+            "metadata":{
+                "name":"QA_LEGACY", "description":"legacy fixture", "project":null,
+                "mode":"protected", "url":LEGACY_URL, "method":"POST", "uids":[fixture.uid],
+                "expires_at":null, "revision":1
+            },
+            "value":PROTECTED
+        }],
+        "audit":[historical_request]
+    }))
+    .unwrap();
+    let mut nonce = [0; aead::NONCE_LEN];
+    SystemRandom::new().fill(&mut nonce).unwrap();
+    let key = fs::read(fixture.root.path().join("key")).unwrap();
+    let key =
+        aead::LessSafeKey::new(aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &key).unwrap());
+    key.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aead::Aad::from(b"agent-secrets/v1"),
+        &mut snapshot,
+    )
+    .unwrap();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(fixture.root.path().join("state/vault.bin"))
+        .unwrap();
+    file.write_all(&nonce).unwrap();
+    file.write_all(&snapshot).unwrap();
+    drop(file);
+    fixture.serve(fixture.uid);
+}
+
+/// Keeps legacy protected records encrypted and inert until an owner revokes them.
+#[test]
+fn legacy_protected_record_is_inert() {
+    let mut fixture = Fixture::start();
+    let historical_request =
+        json!({"at":1,"uid":fixture.uid,"op":"request","name":"QA_LEGACY","ok":true});
+    seed_legacy_protected(&mut fixture, &historical_request);
+
+    let expected_list = json!([{
+        "name":"QA_LEGACY", "description":"legacy fixture", "project":null,
+        "mode":"protected", "url":null, "method":null, "uids":[fixture.uid],
+        "expires_at":null, "revision":1
+    }]);
+    assert_eq!(fixture.data(&["list"], None), expected_list);
+    assert_eq!(fixture.wire_data(&hub_list(None)), expected_list);
+    fixture.refuses_run("QA_LEGACY", "forbidden");
+    fixture.refuses(
+        &["rotate", "QA_LEGACY", "--revision", "1"],
+        Some(ROTATED),
+        "forbidden",
+    );
+    fixture.refuses(
+        &["grant", "QA_LEGACY", "--revision", "1"],
+        None,
+        "forbidden",
+    );
+    fixture.refuses(&["put", "QA_LEGACY"], Some(ORIGINAL), "conflict");
+    fixture.wire_refuses(
+        &json!({"op":"request","name":"QA_LEGACY","body":null}),
+        "invalid_request",
+    );
+
+    fixture.restart(if fixture.uid == 0 { 1 } else { 0 });
+    assert_eq!(fixture.data(&["list"], None), json!([]));
+    fixture.refuses_run("QA_LEGACY", "forbidden");
+    fixture.refuses(
+        &["revoke", "QA_LEGACY", "--revision", "1"],
+        None,
+        "forbidden",
+    );
+
+    fixture.restart(fixture.uid);
+    assert_eq!(fixture.data(&["list"], None), expected_list);
+    assert!(assert_state_ciphertext(&fixture.root.path().join("state")) > 0);
+    let audit = fixture.data(&["audit"], None);
+    let requests = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["op"] == "request");
+    assert!(requests.eq([&historical_request]));
+    assert_eq!(
+        fixture.data(&["revoke", "QA_LEGACY", "--revision", "1"], None),
+        json!({"name":"QA_LEGACY"})
+    );
+    assert_eq!(fixture.data(&["list"], None), json!([]));
 }
 
 /// Checks a granted caller retains env access when a restarted service has a different owner UID.
@@ -559,14 +727,7 @@ fn cli_restart_keeps_service_uid_distinct_from_owner() {
     let mut fixture = Fixture::start();
     assert_eq!(
         fixture.data(
-            &[
-                "put",
-                "QA_TRUSTED",
-                "--mode",
-                "trusted",
-                "--uid",
-                &fixture.uid.to_string()
-            ],
+            &["put", "QA_TRUSTED", "--uid", &fixture.uid.to_string()],
             Some(ORIGINAL),
         ),
         json!({"name":"QA_TRUSTED"})
@@ -593,14 +754,7 @@ fn cli_refuses_expired_credential() {
     let expires_at = unix_seconds() + 2;
     assert_eq!(
         fixture.data(
-            &[
-                "put",
-                "QA_EXPIRES",
-                "--mode",
-                "trusted",
-                "--expires-at",
-                &expires_at.to_string()
-            ],
+            &["put", "QA_EXPIRES", "--expires-at", &expires_at.to_string()],
             Some(ORIGINAL)
         ),
         json!({"name":"QA_EXPIRES"})
@@ -668,14 +822,7 @@ fn vault_migration_preserves_credentials_and_disables_legacy_bootstrap() {
     let legacy_key_path = fixture.root.path().join("key");
     let legacy_key = fs::read(&legacy_key_path).unwrap();
     fixture.data(
-        &[
-            "put",
-            "QA_TRUSTED",
-            "--mode",
-            "trusted",
-            "--uid",
-            &uid.to_string(),
-        ],
+        &["put", "QA_TRUSTED", "--uid", &uid.to_string()],
         Some(ORIGINAL),
     );
     let revision = fixture.data(&["list"], None)[0]["revision"]
@@ -830,14 +977,7 @@ fn vault_admin_requires_owner_peer_uid() {
 
     fixture.restart(fixture.uid);
     fixture.data(
-        &[
-            "put",
-            "QA_TRUSTED",
-            "--mode",
-            "trusted",
-            "--uid",
-            &fixture.uid.to_string(),
-        ],
+        &["put", "QA_TRUSTED", "--uid", &fixture.uid.to_string()],
         Some(ORIGINAL),
     );
     let session = vault_session(&fixture, &activation);
@@ -1027,14 +1167,7 @@ fn vault_pairing_proofs_are_ephemeral_and_single_use() {
 fn vault_pairing_migrates_existing_legacy_state() {
     let mut fixture = Fixture::start();
     fixture.data(
-        &[
-            "put",
-            "QA_TRUSTED",
-            "--mode",
-            "trusted",
-            "--uid",
-            &fixture.uid.to_string(),
-        ],
+        &["put", "QA_TRUSTED", "--uid", &fixture.uid.to_string()],
         Some(ORIGINAL),
     );
     let before = fixture.data(&["list"], None);

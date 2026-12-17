@@ -33,9 +33,7 @@ async fn protocol() {
             .stderr(Stdio::null());
         let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
         let listed = client.list_tools(Default::default()).await.unwrap();
-        let expected: serde_json::Value =
-            serde_json::from_str(include_str!("../schemas/tools.json")).unwrap();
-        assert_eq!(serde_json::to_value(&listed.tools).unwrap(), expected);
+        assert_catalog(&serde_json::json!({"tools": listed.tools}));
         let result = client
             .call_tool(CallToolRequestParams::new("get_status"))
             .await
@@ -117,11 +115,18 @@ fn modern_request(method: &str) -> serde_json::Value {
     }}})
 }
 
-/// Require a nonempty live catalog identical to the reviewed snapshot.
+/// Require the exact read-only tools and their reviewed schemas.
 fn assert_catalog(result: &serde_json::Value) {
     let expected: serde_json::Value =
         serde_json::from_str(include_str!("../schemas/tools.json")).unwrap();
-    assert!(!result["tools"].as_array().unwrap().is_empty());
+    let mut names = result["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["get_status", "list_secrets"]);
     assert_eq!(result["tools"], expected);
 }
 
@@ -255,7 +260,7 @@ async fn serve_fixture(
     }
 }
 
-/// Exercise pagination, scoped protected forwarding and capability denial over MCP.
+/// Exercise metadata pagination, disabled legacy rendering and capability denial over MCP.
 #[tokio::test]
 async fn mcp_service_tools() {
     use serde_json::json;
@@ -266,8 +271,8 @@ async fn mcp_service_tools() {
         .map(|n| {
             json!({
                 "name": format!("KEY_{n:02}"), "description":"Untrusted\nlabel",
-                "project":null,"mode":"protected","url":"https://example.invalid/path",
-                "method":"POST","uids":[],"expires_at":(n == 17).then_some(0),"revision":1
+                "project":null,"mode":if n == 17 { "protected" } else { "trusted" },
+                "url":null,"method":null,"uids":[],"expires_at":(n == 17).then_some(0),"revision":1
             })
         })
         .collect::<Vec<_>>();
@@ -277,18 +282,6 @@ async fn mcp_service_tools() {
             vec![
                 (json!({"op":"list"}), json!({"ok":true,"data":rows})),
                 (json!({"op":"list"}), json!({"ok":true,"data":rows})),
-                (
-                    json!({"op":"request","name":"KEY_01","body":{"input":3}}),
-                    json!({"ok":true,"data":{"status":201,"body":{"result":"accepted"}}}),
-                ),
-                (
-                    json!({"op":"request","name":"KEY_01","body":null}),
-                    json!({"ok":true,"data":{"status":202,"body":"x".repeat(5000)}}),
-                ),
-                (
-                    json!({"op":"request","name":"KEY_01","body":null}),
-                    json!({"ok":false,"error":"upstream"}),
-                ),
             ],
         );
         let rpc = async {
@@ -303,7 +296,7 @@ async fn mcp_service_tools() {
             let page = first["content"][0]["text"].as_str().unwrap();
             assert_eq!(first["isError"], false, "{page}");
             assert!(
-                page.contains("KEY_00 | protected POST | \"Untrusted\\nlabel\""),
+                page.contains("KEY_00 | trusted | \"Untrusted\\nlabel\""),
                 "{page}"
             );
             assert!(page.contains("Next page: list_secrets after=KEY_15"));
@@ -318,7 +311,7 @@ async fn mcp_service_tools() {
             let second = serde_json::to_value(second).unwrap();
             let page = second["content"][0]["text"].as_str().unwrap();
             assert_eq!(second["isError"], false, "{page}");
-            assert!(page.contains("KEY_17 | protected POST | expires_at=0"));
+            assert!(page.contains("KEY_17 | protected (disabled) | expires_at=0"));
             assert!(!page.contains("KEY_15"));
             assert!(!page.contains("Next page"));
             for tool in ["env", "grant", "rotate", "put", "revoke", "audit"] {
@@ -329,48 +322,13 @@ async fn mcp_service_tools() {
                         .is_err()
                 );
             }
-            let forged = client
-                .call_tool(
-                    CallToolRequestParams::new("secret_http_request").with_arguments(
-                        json!({"name":"KEY_01","url":"https://example.invalid"})
-                            .as_object()
-                            .unwrap()
-                            .clone(),
-                    ),
-                )
-                .await
-                .unwrap();
-            assert_eq!(serde_json::to_value(forged).unwrap()["isError"], true);
-
-            for (args, is_error, text) in [
-                (
-                    json!({"name":"KEY_01","body":{"input":3}}),
-                    false,
-                    "HTTP_RESPONSE KEY_01 201\nJSON body: {\"result\":\"accepted\"}",
-                ),
-                (
-                    json!({"name":"KEY_01"}),
-                    false,
-                    "HTTP_RESPONSE KEY_01 202\nJSON body omitted",
-                ),
-                (
-                    json!({"name":"KEY_01"}),
-                    true,
-                    "OUTCOME_UNKNOWN upstream KEY_01",
-                ),
-            ] {
-                let call = CallToolRequestParams::new("secret_http_request")
-                    .with_arguments(args.as_object().unwrap().clone());
-                let result = serde_json::to_value(client.call_tool(call).await.unwrap()).unwrap();
-                assert_eq!(result["isError"], is_error);
-                assert!(
-                    result["content"][0]["text"]
-                        .as_str()
-                        .unwrap()
-                        .contains(text),
-                    "{result}"
-                );
-            }
+            let removed = CallToolRequestParams::new("secret_http_request").with_arguments(
+                json!({"name":"KEY_01","body":{"input":3}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            assert!(client.call_tool(removed).await.is_err());
             client.cancel().await.unwrap();
         };
         tokio::join!(fixture, rpc);

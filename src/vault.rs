@@ -5,6 +5,7 @@
 mod control;
 mod envelope;
 
+use crate::SecretMode;
 use control::{Mode, Pairing};
 pub(crate) use control::{hub_request, valid_code, valid_hex};
 use envelope::Key;
@@ -60,21 +61,10 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// A bearer must survive HTTP header handling byte-for-byte, so a reflected
-/// token still matches what the proxy redacts. Trusted values never enter HTTP.
-fn valid_credential(mode: &str, value: &str) -> bool {
-    (1..=8192).contains(&value.len())
-        && match mode {
-            "protected" => value.bytes().all(|b| b.is_ascii_graphic()),
-            "trusted" => !value.contains(char::is_control),
-            _ => false,
-        }
-}
-
-/// Validate a new credential against the key's immutable mode.
-fn credential<'a>(req: &'a Value, mode: &str) -> Result<&'a str, &'static str> {
+/// Validate a new trusted value before it enters the snapshot.
+fn credential(req: &Value) -> Result<&str, &'static str> {
     let value: &str = field(req, "value")?;
-    if !valid_credential(mode, value) {
+    if !(1..=8192).contains(&value.len()) || value.contains(char::is_control) {
         return Err(INVALID);
     }
     Ok(value)
@@ -89,14 +79,21 @@ fn grants(req: &Value) -> Result<Vec<u32>, &'static str> {
     field(req, "uids")
 }
 
-/// The entire allowlist for list replies. Project never participates in access.
+/// Require a literal trusted mode and the normalized null endpoint placeholders.
+pub(crate) fn trusted_put(req: &Value) -> bool {
+    req["mode"] == "trusted"
+        && req.get("url") == Some(&Value::Null)
+        && req.get("method") == Some(&Value::Null)
+}
+
+/// Stored metadata retains the original mode and any legacy endpoint across rewrites.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
     name: String,
     description: String,
     project: Option<String>,
-    mode: String,
+    mode: SecretMode,
     url: Option<String>,
     method: Option<String>,
     uids: Vec<u32>,
@@ -105,15 +102,18 @@ struct Metadata {
 }
 
 impl Metadata {
-    /// Validates storage invariants. The daemon checks proxy URL policy before put.
+    /// Only trusted, endpoint-free records may be created.
     fn from_put(req: &Value, name: &str, revision: u64) -> Result<Self, &'static str> {
+        if !trusted_put(req) {
+            return Err(INVALID);
+        }
         let meta = Self {
             name: name.to_owned(),
             description: field(req, "description")?,
             project: field(req, "project")?,
-            mode: field(req, "mode")?,
-            url: field(req, "url")?,
-            method: field(req, "method")?,
+            mode: SecretMode::Trusted,
+            url: None,
+            method: None,
             uids: grants(req)?,
             expires_at: field(req, "expires_at")?,
             revision,
@@ -128,20 +128,16 @@ impl Metadata {
         {
             return Err(INVALID);
         }
-        match (
-            meta.mode.as_str(),
-            meta.url.as_deref(),
-            meta.method.as_deref(),
-        ) {
-            ("trusted", None, None) => {}
-            ("protected", Some(url), Some("GET" | "POST"))
-                if url.len() <= 2048
-                    && url.starts_with("https://")
-                    && url.len() > "https://".len()
-                    && !url.contains(|c: char| c.is_control() || c.is_whitespace()) => {}
-            _ => return Err(INVALID),
-        }
         Ok(meta)
+    }
+
+    /// Keep the list wire shape without disclosing an old endpoint or changing stored data.
+    fn listed(&self) -> Value {
+        json!({
+            "name": self.name, "description": self.description, "project": self.project,
+            "mode": self.mode, "url": null, "method": null, "uids": self.uids,
+            "expires_at": self.expires_at, "revision": self.revision
+        })
     }
 
     /// Expiration is inclusive, in Unix seconds.
@@ -208,7 +204,7 @@ impl State {
         self.audit.truncate(MAX_AUDIT);
     }
 
-    /// Resolve a live grant before checking the intended use of a credential.
+    /// Release only live trusted entries to the owner or a granted peer.
     fn access(&self, uid: u32, owner: bool, name: &str, at: u64) -> Result<&Entry, &'static str> {
         if !valid_name(name) {
             return Err(INVALID);
@@ -218,7 +214,9 @@ impl State {
             .iter()
             .find(|e| e.metadata.name == name)
             .ok_or(if owner { "not_found" } else { FORBIDDEN })?;
-        if !owner && !entry.metadata.uids.contains(&uid) {
+        if entry.metadata.mode != SecretMode::Trusted
+            || (!owner && !entry.metadata.uids.contains(&uid))
+        {
             return Err(FORBIDDEN);
         }
         if entry.metadata.expired(at) {
@@ -227,15 +225,15 @@ impl State {
         Ok(entry)
     }
 
-    /// Apply an owner mutation to this candidate snapshot. The caller discards
-    /// the candidate if it would make listing or future audits impossible.
+    /// Apply an owner mutation to a candidate snapshot. Legacy protected names
+    /// remain reserved until an explicit, revision-checked revoke.
     fn mutate(&mut self, op: &str, name: &str, req: &Value) -> Result<Value, &'static str> {
         let index = self.entries.iter().position(|e| e.metadata.name == name);
         let next = self.revision.checked_add(1).filter(|n| *n <= MAX_REVISION);
         if op == "put" {
             let revision = next.ok_or(UNAVAILABLE)?;
             let metadata = Metadata::from_put(req, name, revision)?;
-            let value = credential(req, &metadata.mode)?;
+            let value = credential(req)?;
             if index.is_some() {
                 return Err("conflict");
             }
@@ -251,8 +249,11 @@ impl State {
             }
             let index = index.ok_or("not_found")?;
             let entry = &mut self.entries[index];
+            if entry.metadata.mode != SecretMode::Trusted && op != "revoke" {
+                return Err(FORBIDDEN);
+            }
             let change = match op {
-                "rotate" => Change::Rotate(credential(req, &entry.metadata.mode)?),
+                "rotate" => Change::Rotate(credential(req)?),
                 "grant" => Change::Grant(grants(req)?),
                 "revoke" => Change::Revoke,
                 _ => return Err(INVALID),
@@ -557,7 +558,7 @@ impl Vault {
         Ok(())
     }
 
-    /// Execute a non-proxy operation and persist its outcome before releasing data.
+    /// Handle owner controls or audit and persist a data operation before releasing its result.
     pub(crate) fn apply(
         &mut self,
         uid: u32,
@@ -592,21 +593,23 @@ impl Vault {
             Err(INVALID)
         } else {
             match op {
-                "list" => {
-                    let metadata: Vec<_> = state
+                "list" => Ok(Value::Array(
+                    state
                         .entries
                         .iter()
                         .map(|e| &e.metadata)
-                        .filter(|m| owner || (m.uids.contains(&uid) && !m.expired(at)))
-                        .collect();
-                    serde_json::to_value(metadata).map_err(unavailable)
-                }
-                "env" => state.access(uid, owner, name, at).and_then(|entry| {
-                    if entry.metadata.mode != "trusted" {
-                        return Err(FORBIDDEN);
-                    }
-                    Ok(json!({"value": entry.value}))
-                }),
+                        .filter(|m| {
+                            owner
+                                || (m.mode == SecretMode::Trusted
+                                    && m.uids.contains(&uid)
+                                    && !m.expired(at))
+                        })
+                        .map(Metadata::listed)
+                        .collect(),
+                )),
+                "env" => state
+                    .access(uid, owner, name, at)
+                    .map(|entry| json!({"value": entry.value})),
                 _ if !owner => Err(FORBIDDEN),
                 "audit" => serde_json::to_value(&state.audit).map_err(unavailable),
                 _ => state.mutate(op, name, req),
@@ -624,43 +627,6 @@ impl Vault {
         state.record(at, uid, op, audit_name, result.is_ok());
         self.save(&state)?;
         result
-    }
-
-    /// Release a protected credential only to the daemon's fixed-endpoint proxy.
-    /// The daemon records both refusals and completed upstream calls separately.
-    pub(crate) fn authorize(
-        &mut self,
-        uid: u32,
-        owner: bool,
-        name: &str,
-    ) -> Result<(String, String, Zeroizing<String>), &'static str> {
-        let state = self.load()?;
-        let entry = state.access(uid, owner, name, now()?)?;
-        let meta = &entry.metadata;
-        if meta.mode != "protected" {
-            return Err(FORBIDDEN);
-        }
-        if !valid_credential(&meta.mode, &entry.value) {
-            return Err(UNAVAILABLE);
-        }
-        Ok((
-            meta.url.clone().ok_or(UNAVAILABLE)?,
-            meta.method.clone().ok_or(UNAVAILABLE)?,
-            Zeroizing::new(entry.value.clone()),
-        ))
-    }
-
-    /// Persist only the proxy outcome. The daemon passes an empty name for
-    /// malformed requests, and no body or upstream data crosses this boundary.
-    pub(crate) fn record_request(
-        &mut self,
-        uid: u32,
-        name: &str,
-        ok: bool,
-    ) -> Result<(), &'static str> {
-        let mut state = self.load()?;
-        state.record(now()?, uid, "request", name, ok);
-        self.save(&state)
     }
 }
 
@@ -696,27 +662,18 @@ mod tests {
         (dir, key)
     }
 
-    /// A complete protected create request with one permitted agent.
+    /// A complete trusted create request with one permitted agent.
     fn put() -> Value {
         json!({
             "op":"put", "name":"SERVICE_TOKEN", "description":"test only",
-            "project":"project-a", "mode":"protected", "url":"https://example.invalid/v1",
-            "method":"POST", "uids":[42], "expires_at":null, "value":"fixture-canary"
+            "project":"project-a", "mode":"trusted", "url":null,
+            "method":null, "uids":[42], "expires_at":null, "value":"fixture-canary"
         })
     }
 
-    /// A trusted key with an optional Unix expiry.
-    fn trusted(name: &str, expires: Option<u64>) -> Value {
-        json!({
-            "op":"put", "name":name, "description":"", "project":null,
-            "mode":"trusted", "url":null, "method":null, "uids":[42],
-            "expires_at":expires, "value":"env-canary"
-        })
-    }
-
-    /// Enforce mode, UID and expiry before releasing a credential.
+    /// Enforce UID grants and expiry before releasing a trusted credential.
     #[test]
-    fn access_is_per_key_and_mode() {
+    fn access_is_per_key() {
         let (dir, key) = fixture();
         let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         let list = json!({"op":"list"});
@@ -727,18 +684,10 @@ mod tests {
             json!({"name":"SERVICE_TOKEN"})
         );
         assert_eq!(vault.apply(1, true, &put()), Err("conflict"));
-        assert_eq!(vault.apply(42, false, &env), Err(FORBIDDEN));
-        assert_eq!(vault.apply(1, true, &env), Err(FORBIDDEN));
-        assert_eq!(
-            vault.authorize(43, false, "SERVICE_TOKEN").err(),
-            Some(FORBIDDEN)
-        );
-        assert_eq!(vault.authorize(43, false, "UNKNOWN").err(), Some(FORBIDDEN));
-        assert_eq!(vault.authorize(1, true, "UNKNOWN").err(), Some("not_found"));
-        let (url, method, value) = vault.authorize(42, false, "SERVICE_TOKEN").unwrap();
-        assert_eq!(url, "https://example.invalid/v1");
-        assert_eq!(method, "POST");
-        assert_eq!(*value, "fixture-canary");
+        assert_eq!(vault.apply(43, false, &env), Err(FORBIDDEN));
+        let unknown = json!({"op":"env", "name":"UNKNOWN"});
+        assert_eq!(vault.apply(43, false, &unknown), Err(FORBIDDEN));
+        assert_eq!(vault.apply(1, true, &unknown), Err("not_found"));
         let mut expected = put();
         let fields = expected.as_object_mut().unwrap();
         fields.remove("op");
@@ -747,35 +696,21 @@ mod tests {
         assert_eq!(vault.apply(42, false, &list).unwrap(), json!([expected]));
         assert_eq!(vault.apply(43, false, &list).unwrap(), json!([]));
 
-        vault.apply(1, true, &trusted("ALLOWED", None)).unwrap();
-        vault.apply(1, true, &trusted("EXPIRED", Some(0))).unwrap();
         let mut expired = put();
         expired["name"] = json!("OLD");
         expired["expires_at"] = json!(0);
         vault.apply(1, true, &expired).unwrap();
-        let allowed = json!({"op":"env","name":"ALLOWED"});
-        assert_eq!(
-            vault.apply(42, false, &allowed).unwrap(),
-            json!({"value":"env-canary"})
-        );
-        assert_eq!(vault.apply(43, false, &allowed), Err(FORBIDDEN));
-        assert_eq!(vault.authorize(1, true, "ALLOWED").err(), Some(FORBIDDEN));
         for (uid, owner) in [(1, true), (42, false)] {
             assert_eq!(
-                vault.apply(uid, owner, &json!({"op":"env","name":"EXPIRED"})),
+                vault.apply(uid, owner, &env).unwrap(),
+                json!({"value":"fixture-canary"})
+            );
+            assert_eq!(
+                vault.apply(uid, owner, &json!({"op":"env","name":"OLD"})),
                 Err("expired")
             );
-            assert_eq!(vault.authorize(uid, owner, "OLD").err(), Some("expired"));
         }
-        assert_eq!(
-            vault
-                .apply(42, false, &list)
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(vault.apply(42, false, &list).unwrap(), json!([expected]));
         assert_eq!(
             vault
                 .apply(1, true, &list)
@@ -783,56 +718,120 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            4
+            2
         );
     }
 
-    /// Header normalization must never turn a stored bearer into a different
-    /// visible token, even when loading an older, authenticated snapshot.
+    /// Old encrypted state keeps its protected grants, endpoint and history through
+    /// migration. Only the owner can see the disabled record and revoke it.
     #[test]
-    fn protected_tokens_must_be_visible_ascii() {
+    fn legacy_protected_entries_are_inert_across_restarts() {
+        let (dir, master) = fixture();
+        let legacy = json!({
+            "metadata":{"name":"OLD","description":"retired","project":"project-a",
+                "mode":"protected","url":"https://example.invalid/old-endpoint",
+                "method":"POST","uids":[42],"expires_at":null,"revision":1},
+            "value":"old-canary"
+        });
+        let history = json!({"at":123,"uid":42,"op":"request","name":"OLD","ok":true});
+        let state: State = serde_json::from_value(json!({
+            "revision":2,
+            "entries":[legacy,{
+                "metadata":{"name":"LIVE","description":"","project":null,"mode":"trusted",
+                    "url":null,"method":null,"uids":[42],"expires_at":null,"revision":2},
+                "value":"live-canary"
+            }],
+            "audit":[history]
+        }))
+        .unwrap();
+        let mut vault = Vault::open(dir.path(), Some(&master)).unwrap();
+        vault.save(&state).unwrap();
+        drop(vault);
+
+        let list = json!({"op":"list"});
+        let old = json!({"op":"env","name":"OLD"});
+        let live = json!({"op":"env","name":"LIVE"});
+        let revoke = json!({"op":"revoke","name":"OLD","revision":1});
+        let mut create = put();
+        create["name"] = json!("OLD");
+        let mut vault = Vault::open(dir.path(), Some(&master)).unwrap();
+        let rows = vault.apply(1, true, &list).unwrap();
+        let mut disabled = legacy["metadata"].clone();
+        disabled["url"] = Value::Null;
+        disabled["method"] = Value::Null;
+        assert_eq!(rows[0], disabled);
+        assert!(!rows.to_string().contains("canary"));
+        assert_eq!(vault.apply(42, false, &list).unwrap(), json!([rows[1]]));
+        assert_eq!(
+            vault.apply(42, false, &live).unwrap(),
+            json!({"value":"live-canary"})
+        );
+        for (uid, owner) in [(42, false), (1, true)] {
+            assert_eq!(vault.apply(uid, owner, &old), Err(FORBIDDEN));
+            let retired = json!({"op":"request","name":"OLD","body":null});
+            assert_eq!(vault.apply(uid, owner, &retired), Err(INVALID));
+        }
+        assert_eq!(vault.apply(1, true, &create), Err("conflict"));
+        for request in [
+            json!({"op":"grant","name":"OLD","revision":1,"uids":[43]}),
+            json!({"op":"rotate","name":"OLD","revision":1,"value":"new-canary"}),
+        ] {
+            let hub = json!({"op":"hub","session":null,"request":request});
+            assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
+        }
+        assert_eq!(vault.apply(42, false, &revoke), Err(FORBIDDEN));
+        let stale = json!({"op":"revoke","name":"OLD","revision":2});
+        assert_eq!(vault.apply(1, true, &stale), Err("conflict"));
+        let activate = json!({"op":"vault_activate","id":"01".repeat(32),
+            "key":"02".repeat(32),"recovery":"03".repeat(32)});
+        vault.apply(1, true, &activate).unwrap();
+        drop(vault);
+
+        let mut vault = Vault::open(dir.path(), None).unwrap();
+        let unlock = |key: &str| json!({"op":"vault_unlock","key":key.repeat(32)});
+        let session = vault.apply(1, true, &unlock("02")).unwrap();
+        assert_eq!(
+            serde_json::to_value(&vault.load().unwrap().entries[0]).unwrap(),
+            legacy
+        );
+        assert_eq!(vault.apply(42, false, &old), Err(FORBIDDEN));
+        let hub = json!({"op":"hub","session":session["session"],"request":revoke});
+        vault.apply(1, true, &hub).unwrap();
+        drop(vault);
+
+        let mut vault = Vault::open(dir.path(), None).unwrap();
+        vault.apply(1, true, &unlock("03")).unwrap();
+        assert_eq!(vault.apply(1, true, &list).unwrap(), json!([rows[1]]));
+        assert_eq!(vault.apply(1, true, &old), Err("not_found"));
+        assert_eq!(
+            vault.apply(42, false, &live).unwrap(),
+            json!({"value":"live-canary"})
+        );
+        let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
+        assert!(!audit.to_string().contains("canary"));
+        let requests: Vec<_> = audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["op"] == "request")
+            .collect();
+        assert_eq!(requests, [&history]);
+    }
+
+    /// Trusted values retain spaces and non-ASCII text on create and rotation.
+    #[test]
+    fn trusted_values_preserve_exact_text() {
         let (dir, key) = fixture();
         let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
-        let bad = [
-            " padded",
-            "padded ",
-            "a\tb",
-            "a\u{7f}",
-            "café",
-            "\u{a0}padded",
-        ];
-        for value in bad {
-            let mut create = put();
-            create["value"] = json!(value);
-            assert_eq!(vault.apply(1, true, &create), Err(INVALID));
-        }
-        vault.apply(1, true, &put()).unwrap();
-        for value in bad {
-            let rotate = json!({"op":"rotate","name":"SERVICE_TOKEN","revision":1,"value":value});
-            assert_eq!(vault.apply(1, true, &rotate), Err(INVALID));
-        }
-        assert_eq!(
-            *vault.authorize(42, false, "SERVICE_TOKEN").unwrap().2,
-            "fixture-canary"
-        );
-        let mut old = vault.load().unwrap();
-        for value in bad {
-            old.entries[0].value = value.to_owned();
-            vault.save(&old).unwrap();
-            assert_eq!(
-                vault.authorize(42, false, "SERVICE_TOKEN").err(),
-                Some(UNAVAILABLE)
-            );
-        }
-        let mut create = trusted("ENV", None);
+        let mut create = put();
         create["value"] = json!(" café ");
         vault.apply(1, true, &create).unwrap();
-        let env = json!({"op":"env", "name":"ENV"});
+        let env = json!({"op":"env", "name":"SERVICE_TOKEN"});
         assert_eq!(
             vault.apply(42, false, &env).unwrap(),
             json!({"value":" café "})
         );
-        let rotate = json!({"op":"rotate","name":"ENV","revision":2,"value":" café 2 "});
+        let rotate = json!({"op":"rotate","name":"SERVICE_TOKEN","revision":1,"value":" café 2 "});
         vault.apply(1, true, &rotate).unwrap();
         assert_eq!(
             vault.apply(42, false, &env).unwrap(),
@@ -840,7 +839,7 @@ mod tests {
         );
     }
 
-    /// Replacing grants preserves the target and value. Recreate never revives
+    /// Replacing grants preserves the value. Recreate never revives
     /// a stale grant, rotation or revoke, including across restart.
     #[test]
     fn mutations_require_the_current_revision() {
@@ -855,14 +854,18 @@ mod tests {
             assert_eq!(vault.apply(42, false, request), Err(FORBIDDEN));
         }
         assert_eq!(vault.apply(1, true, &grant).unwrap(), json!({"name":name}));
-        assert_eq!(vault.authorize(42, false, name).err(), Some(FORBIDDEN));
-        let (url, method, value) = vault.authorize(43, false, name).unwrap();
-        assert_eq!(url, "https://example.invalid/v1");
-        assert_eq!(method, "POST");
-        assert_eq!(*value, "fixture-canary");
+        let env = json!({"op":"env","name":name});
+        assert_eq!(vault.apply(42, false, &env), Err(FORBIDDEN));
+        assert_eq!(
+            vault.apply(43, false, &env).unwrap(),
+            json!({"value":"fixture-canary"})
+        );
         assert_eq!(vault.apply(1, true, &grant), Err("conflict"));
         vault.apply(1, true, &rotate).unwrap();
-        assert_eq!(*vault.authorize(43, false, name).unwrap().2, "new-canary");
+        assert_eq!(
+            vault.apply(43, false, &env).unwrap(),
+            json!({"value":"new-canary"})
+        );
         vault
             .apply(
                 1,
@@ -870,10 +873,10 @@ mod tests {
                 &json!({"op":"grant","name":name,"revision":3,"uids":[]}),
             )
             .unwrap();
-        assert_eq!(vault.authorize(43, false, name).err(), Some(FORBIDDEN));
-        assert!(vault.authorize(1, true, name).is_ok());
+        assert_eq!(vault.apply(43, false, &env), Err(FORBIDDEN));
+        assert!(vault.apply(1, true, &env).is_ok());
         vault.apply(1, true, &revoke).unwrap();
-        assert_eq!(vault.authorize(1, true, name).err(), Some("not_found"));
+        assert_eq!(vault.apply(1, true, &env), Err("not_found"));
         drop(vault);
         let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         vault.apply(1, true, &put()).unwrap();
@@ -899,10 +902,10 @@ mod tests {
             ("project", json!("x/y")),
             ("project", json!("")),
             ("mode", json!({"trusted": null})),
-            ("mode", json!("trusted")),
+            ("mode", json!("protected")),
             ("method", json!("PUT")),
             ("url", json!("http://example.invalid")),
-            ("url", Value::Null),
+            ("url", json!("https://example.invalid")),
             ("uids", json!([4294967296u64])),
             ("uids", json!(vec![1; 65])),
             ("uids", json!(["42"])),
@@ -971,8 +974,13 @@ mod tests {
                 &json!({"op":"grant","name":"SERVICE_TOKEN","revision":1,"uids":[]}),
             )
             .unwrap();
-        vault.record_request(42, "SERVICE_TOKEN", false).unwrap();
-        vault.record_request(43, "invalid-canary", false).unwrap();
+        for name in ["SERVICE_TOKEN", "invalid-canary"] {
+            assert!(
+                vault
+                    .apply(42, false, &json!({"op":"env","name":name}))
+                    .is_err()
+            );
+        }
         drop(vault);
         let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
@@ -980,7 +988,7 @@ mod tests {
         assert!(audit[0]["name"].is_null());
         assert_eq!(
             audit[1],
-            json!({"at":audit[1]["at"],"uid":42,"op":"request","name":"SERVICE_TOKEN","ok":false})
+            json!({"at":audit[1]["at"],"uid":42,"op":"env","name":"SERVICE_TOKEN","ok":false})
         );
         assert_eq!(audit[2]["op"], "grant");
         assert_eq!(audit[3]["op"], "put");
@@ -1017,8 +1025,8 @@ mod tests {
         bytes[aead::NONCE_LEN] ^= 1;
         disk::write(&path, &bytes).unwrap();
         assert_eq!(
-            vault.authorize(42, false, "SERVICE_TOKEN").err(),
-            Some(UNAVAILABLE)
+            vault.apply(42, false, &json!({"op":"env","name":"SERVICE_TOKEN"})),
+            Err(UNAVAILABLE)
         );
         assert_eq!(vault.apply(1, true, &put()), Err(UNAVAILABLE));
         drop(vault);
@@ -1180,21 +1188,19 @@ mod tests {
         assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
         hub["session"] = first["session"].clone();
         assert_eq!(vault.apply(1, true, &hub).unwrap()[0]["uids"], json!([42]));
-        assert!(vault.authorize(42, false, "SERVICE_TOKEN").is_ok());
+        let env = json!({"op":"env","name":"SERVICE_TOKEN"});
         assert_eq!(
-            vault.authorize(43, false, "SERVICE_TOKEN").err(),
-            Some(FORBIDDEN)
+            vault.apply(42, false, &env).unwrap(),
+            json!({"value":"fixture-canary"})
         );
+        assert_eq!(vault.apply(43, false, &env), Err(FORBIDDEN));
         let unlock = json!({"op":"vault_unlock","key":"03".repeat(32)});
         let second = vault.apply(1, true, &unlock).unwrap();
         let lock = json!({"op":"vault_lock","session":second["session"]});
         assert_eq!(vault.apply(42, false, &lock), Err(FORBIDDEN));
         vault.apply(1, true, &lock).unwrap();
         assert!(Vault::open(dir.path(), Some(&master)).is_err());
-        assert_eq!(
-            vault.authorize(42, false, "SERVICE_TOKEN").err(),
-            Some(UNAVAILABLE)
-        );
+        assert_eq!(vault.apply(42, false, &env), Err(UNAVAILABLE));
         assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
         vault.apply(1, true, &unlock).unwrap();
         assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));

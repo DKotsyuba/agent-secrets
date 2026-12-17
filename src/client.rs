@@ -16,7 +16,7 @@ use tokio::{
 use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum request or response frame size, including the line ending.
-pub(crate) const MAX_FRAME: usize = 1024 * 1024;
+const MAX_FRAME: usize = 1024 * 1024;
 /// Maximum UTF-8 byte length of a secret value.
 pub(crate) const MAX_VALUE: usize = 8192;
 const DEFAULT_SOCKET: &str = "/run/agent-secrets/secrets.sock";
@@ -184,7 +184,6 @@ fn decode_reply(reply: Value) -> Result<Value, &'static str> {
                 Some("forbidden") => "forbidden",
                 Some("not_found") => "not_found",
                 Some("conflict") => "conflict",
-                Some("upstream") => "upstream",
                 Some("expired") => "expired",
                 _ => "unavailable",
             },
@@ -194,15 +193,25 @@ fn decode_reply(reply: Value) -> Result<Value, &'static str> {
 }
 
 /// Connect using the configured socket and expected UID, returning data only.
-/// Configuration, transport and malformed replies use the fixed unavailable code.
+/// Suppress endpoints from older list replies during rollout. Configuration,
+/// transport and malformed replies use the fixed unavailable code.
 pub(crate) async fn call(req: Value) -> Result<Value, &'static str> {
+    let list = req["op"] == "list";
     let req = Request(req);
     let (path, server_uid) = endpoint()?;
     let mut frame = RequestFrame(Zeroizing::new(Vec::new()));
     serde_json::to_writer(&mut frame, &req.0).map_err(|_| "invalid_request")?;
     drop(req);
     frame.0.push(b'\n');
-    timeout(Duration::from_secs(30), exchange(&path, server_uid, frame))
+    let mut data = timeout(Duration::from_secs(30), exchange(&path, server_uid, frame))
         .await
-        .map_err(|_| "unavailable")?
+        .map_err(|_| "unavailable")??;
+    if list {
+        for row in data.as_array_mut().ok_or("unavailable")? {
+            let fields = row.as_object_mut().ok_or("unavailable")?;
+            fields.insert("url".into(), Value::Null);
+            fields.insert("method".into(), Value::Null);
+        }
+    }
+    Ok(data)
 }

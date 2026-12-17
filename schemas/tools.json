@@ -37,31 +37,5 @@
       "type": "object"
     },
     "name": "list_secrets"
-  },
-  {
-    "annotations": {
-      "destructiveHint": true,
-      "idempotentHint": false,
-      "openWorldHint": true,
-      "readOnlyHint": false
-    },
-    "description": "Forward an authenticated request to a protected secret's fixed HTTPS URL and method. POST can change upstream state. The result gives the HTTP status and JSON body.",
-    "inputSchema": {
-      "additionalProperties": false,
-      "properties": {
-        "body": {
-          "description": "JSON request body. Omit or send null for GET."
-        },
-        "name": {
-          "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
-          "type": "string"
-        }
-      },
-      "required": [
-        "name"
-      ],
-      "type": "object"
-    },
-    "name": "secret_http_request"
   }
 ]

@@ -1,14 +1,13 @@
 //! Agent Secrets CLI and MCP entry points for the local vault service.
 mod client;
 mod daemon;
-mod proxy;
 mod response;
 mod run_output;
 mod tools;
 mod vault;
 use agent_mcp_delivery::{InstallOptions, install, use_version};
 use agent_mcp_presentation::Renderer;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext,
 };
@@ -79,11 +78,11 @@ enum Commands {
     },
     /// Show a one-use code on the owner's terminal for passkey setup in Hub.
     Init,
-    /// List metadata visible to the calling Unix account.
+    /// List visible metadata. Legacy protected entries are disabled and can only be revoked.
     List,
     /// Read the owner-only audit log.
     Audit,
-    /// Create a secret using a value read from piped stdin.
+    /// Create a trusted secret using a value read from piped stdin.
     Put {
         #[arg(value_parser = parse_name)]
         name: String,
@@ -91,12 +90,9 @@ enum Commands {
         description: String,
         #[arg(long)]
         project: Option<String>,
-        #[arg(long)]
-        mode: SecretMode,
-        #[arg(long, required_if_eq("mode", "protected"))]
-        url: Option<String>,
-        #[arg(long, required_if_eq("mode", "protected"))]
-        method: Option<HttpMethod>,
+        /// Accept the legacy spelling for trusted secrets.
+        #[arg(long, default_value = "trusted", value_parser = ["trusted"], hide = true)]
+        mode: String,
         #[arg(long = "uid")]
         uids: Vec<u32>,
         #[arg(long)]
@@ -125,24 +121,14 @@ enum Commands {
         #[arg(long = "uid")]
         uids: Vec<u32>,
     },
-    /// Forward a protected request with optional JSON piped to stdin.
-    Request {
-        #[arg(value_parser = parse_name)]
-        name: String,
-    },
-    /// Run with trusted secrets in the child environment and mask matching output.
+    /// Give a trusted child process the actual secret values in its environment.
+    ///
+    /// Masking exact matches in stdout and stderr only mitigates accidental disclosure.
     Run {
         #[arg(long = "secret", required = true, value_parser = parse_name)]
         secrets: Vec<String>,
         #[arg(last = true, required = true, value_name = "COMMAND ARGS")]
         command: Vec<OsString>,
-    },
-    /// Run the local HTTP adapter for one protected secret.
-    Proxy {
-        #[arg(value_parser = parse_name)]
-        name: String,
-        #[arg(long, default_value_t = 0)]
-        port: u16,
     },
     /// Run the protocol-only stdio endpoint.
     Mcp,
@@ -171,22 +157,12 @@ enum Commands {
         command: ReleaseCommand,
     },
 }
-/// Product modes serialized with the wire's lowercase spelling.
-#[derive(Clone, ValueEnum, serde::Deserialize, serde::Serialize)]
+/// On-disk and list labels. Protected entries survive upgrades for owner revocation only.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 enum SecretMode {
     Trusted,
     Protected,
-}
-
-/// Allowed protected endpoint methods, using the same spelling on CLI and wire.
-#[derive(Clone, ValueEnum, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "UPPERCASE")]
-enum HttpMethod {
-    #[value(name = "GET")]
-    Get,
-    #[value(name = "POST")]
-    Post,
 }
 
 /// Validate IDs before a service call or child process can be started.
@@ -234,7 +210,7 @@ impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
-            .with_instructions("Use list_secrets to find protected secret names granted to this Unix account. Each name has a fixed destination and method.")
+            .with_instructions("Use list_secrets to inspect metadata visible to this Unix account. MCP cannot retrieve secret values.")
     }
     /// Return the static catalog; modern requests cache it privately for 60 seconds.
     /// Pagination is unused; legacy sessions retain their original wire fields.
@@ -317,18 +293,14 @@ async fn init() -> Result<(), &'static str> {
     ).map_err(|_| "Could not display the setup code. Run agent-secrets init again.")
 }
 
-/// Read limited noninteractive input and clear its buffer on drop.
-/// A terminal is accepted as empty input only when no body is required.
-fn read_stdin(limit: usize, allow_terminal: bool) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+/// Read a bounded UTF-8 secret from piped stdin, dropping at most one final LF or CRLF.
+fn read_secret() -> Result<String, &'static str> {
     let input = io::stdin();
-    let mut buffer = Zeroizing::new(Vec::with_capacity((limit + 1).min(client::MAX_VALUE + 3)));
     if input.is_terminal() {
-        return if allow_terminal {
-            Ok(buffer)
-        } else {
-            Err("invalid_request")
-        };
+        return Err("invalid_request");
     }
+    let limit = client::MAX_VALUE + 2;
+    let mut buffer = Zeroizing::new(Vec::with_capacity(limit + 1));
     input
         .lock()
         .take((limit + 1) as u64)
@@ -337,13 +309,7 @@ fn read_stdin(limit: usize, allow_terminal: bool) -> Result<Zeroizing<Vec<u8>>, 
     if buffer.len() > limit {
         return Err("invalid_request");
     }
-    Ok(buffer)
-}
-
-/// Read a UTF-8 secret from stdin, dropping at most one final LF or CRLF.
-fn read_secret() -> Result<String, &'static str> {
-    let input = read_stdin(client::MAX_VALUE + 2, false)?;
-    let value = std::str::from_utf8(&input).map_err(|_| "invalid_request")?;
+    let value = std::str::from_utf8(&buffer).map_err(|_| "invalid_request")?;
     let value = value
         .strip_suffix("\r\n")
         .or_else(|| value.strip_suffix('\n'))
@@ -352,15 +318,6 @@ fn read_secret() -> Result<String, &'static str> {
         return Err("invalid_request");
     }
     Ok(value.to_owned())
-}
-
-/// Read one JSON request body, interpreting empty stdin as JSON null.
-fn read_body() -> Result<Value, &'static str> {
-    let input = read_stdin(client::MAX_FRAME, true)?;
-    if input.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Value::Null);
-    }
-    serde_json::from_slice(&input).map_err(|_| "invalid_request")
 }
 
 /// Execute a CLI service operation and print its data-only success response.
@@ -452,14 +409,12 @@ async fn main() -> ExitCode {
             description,
             project,
             mode,
-            url,
-            method,
             uids,
             expires_at,
         } => service_cli(read_secret().map(|value| {
             let mut req = json!({
                 "op":"put", "name":name, "description":description, "project":project, "mode":mode,
-                "url":url, "method":method, "uids":uids, "expires_at":expires_at
+                "url":null, "method":null, "uids":uids, "expires_at":expires_at
             });
             req["value"] = Value::String(value);
             req
@@ -486,10 +441,6 @@ async fn main() -> ExitCode {
             ))
             .await
         }
-        Commands::Request { name } => {
-            service_cli(read_body().map(|body| json!({"op":"request", "name":name, "body":body})))
-                .await
-        }
         Commands::Run { secrets, command } => match run_trusted(secrets, command).await {
             Ok(code) => code,
             Err(code) => {
@@ -497,7 +448,6 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Commands::Proxy { name, port } => finish_cli(proxy::listen(&name, port).await),
         Commands::SelfInstall {
             bundle,
             home,

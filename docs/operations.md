@@ -5,7 +5,7 @@
 The CLI and MCP are clients of the local Linux service. A client-only
 installation connects to an existing service. First-time setup requires the
 running service, its configured owner UID and a trusted socket. Use Agent
-Secrets 0.1.3 and Agent Hub 0.4.56 for fresh setup. For an existing vault,
+Secrets 0.1.4 and Agent Hub 0.4.57 for fresh setup. For a legacy master-key vault,
 follow the [legacy upgrade procedure](#upgrade-a-legacy-vault).
 The standalone owner flow uses the CLI and Hub. It requires no agent or MCP
 registration.
@@ -41,7 +41,7 @@ registration.
    directory with mode `0700`. The unit gives the service no capabilities,
    hides home directories and makes the system filesystem read-only apart
    from service-managed writable paths and private temporary storage. It
-   permits Unix sockets and IPv4/IPv6 for DNS and HTTPS. The fresh unit omits
+   permits only Unix sockets. The fresh unit omits
    `--key-file`. A clean state directory is required for fresh startup. The
    service then starts uninitialized and locked and can restart in that state.
    Ordinary vault access requires completed setup. Explicitly supplying
@@ -92,31 +92,28 @@ or unit syntax check alone cannot establish effective host isolation.
 | `init` | Issues a single-use setup code to the configured owner in an interactive terminal. Also works on legacy state for conversion. |
 | `list` | Shows metadata visible to the caller. |
 | `audit` | Shows owner-only audit records, newest first. |
-| `put NAME [--description TEXT] [--project SLUG] --mode trusted\|protected [--url URL --method GET\|POST] [--uid UID]… [--expires-at UNIX]` | Creates a key. The value comes from stdin. |
+| `put NAME [--description TEXT] [--project SLUG] [--mode trusted] [--uid UID]… [--expires-at UNIX]` | Creates a trusted key. The value comes from stdin. |
 | `rotate NAME --revision N` | Replaces the value from stdin. |
-| `grant NAME --revision N [--uid UID]…` | Replaces the entire UID list and increments the revision. Omit all `--uid` flags to clear agent grants. The value, mode and endpoint stay as configured. |
+| `grant NAME --revision N [--uid UID]…` | Replaces the entire UID list and increments the revision. Omit all `--uid` flags to clear agent grants. |
 | `revoke NAME --revision N` | Removes the key. |
-| `request NAME` | Uses a protected key. Reads JSON on stdin. Empty input means null. For GET, provide null or empty input. |
 | `run --secret NAME [--secret NAME]… -- COMMAND ARGS...` | Runs the command with the named trusted values in its environment and masks matching stdout and stderr. `PATH` and names beginning with `LD_` are reserved. |
-| `proxy NAME [--port N]` | Exposes a protected key to a loopback client for the lifetime of the proxy. The default port is 0 for OS allocation. |
 | `mcp` | Serves the MCP tools over stdio. |
 
-For `put` and `rotate`, protected credential values use only visible ASCII
-bytes (`0x21` through `0x7E`). `rotate` replaces a single stored credential.
+The optional `--mode trusted` flag keeps existing trusted creation scripts
+compatible. `put` rejects `--mode protected`, `--url` and `--method`.
 Back up the vault and its matching unlock material as described below.
 
 Take the current revision from `list` before rotating, changing grants or
 revoking. If confirmation is lost or a revision conflicts, read current
 metadata and audit before deciding whether to submit another mutation.
-Revoking a local key does not invalidate copies or undo requests already
-sent upstream.
+Revoke any exposed copies at the credential provider as well.
 
 Only launch trusted commands you are willing to give the actual values.
 Those values may be inherited or copied by the child. Keep values out of
 shell arguments, history, logs and transcripts.
 
-`run` replaces exact, nonempty injected values in each original output stream
-with `[REDACTED]` by default. If an injected value could appear within the
+`run` mitigates accidental disclosure by replacing exact, nonempty injected
+values in each original output stream with `[REDACTED]` by default. If an injected value could appear within the
 marker or form across its edges, the runner uses `[MASKED]`, or a tab if
 neither bracketed marker is safe.
 It masks substrings, so short values can also change unrelated
@@ -145,15 +142,48 @@ can outlive the runner. On HUP, INT, QUIT or TERM, the runner forwards the
 signal and keeps draining both streams for up to one second before forced
 cleanup, then returns 128 plus the received signal.
 
-A proxy listens on `127.0.0.1:<port>` and accepts `POST /`. Its terminal
-stderr shows the actual URL and a temporary bearer independent of the
-upstream credential. Run it from a private terminal. Supply the temporary
-bearer through a private input to the local HTTP client for the
-`Authorization: Bearer` header. Keep it out of command arguments, captured
-stderr, shared logs and URLs. The proxy times out after 15 seconds. An upstream
-error, timeout or lost reply can leave the outcome of an upstream POST
-uncertain. Check the upstream outcome before deciding whether to resend it.
-Stop the proxy when its local client is done.
+## Upgrade from protected forwarding
+
+Schedule a maintenance window with the owner. The service restart interrupts
+vault access, ends existing passkey owner sessions and leaves a passkey
+vault locked.
+
+1. Retire old Hub instances, long-lived proxies and CLI/MCP clients before
+   the cutover. Take a [consistent backup](#backup-and-restore) with the
+   matching unlock material.
+2. Replace and restart the daemon with Agent Secrets 0.1.4 **before**
+   upgrading Hub to 0.4.57 or upgrading and restarting CLI/MCP clients.
+   The daemon enforces the disabled-record policy. Upgraded clients cannot
+   guarantee that policy while the old daemon is running. Keep the existing
+   state directory and unlock configuration.
+3. After the daemon and Hub are upgraded, the owner must unlock a passkey
+   vault again with a passkey or the recovery secret before vault access
+   resumes.
+
+To convert a master-key vault to passkey mode, follow the
+[separate conversion procedure](#upgrade-a-legacy-vault).
+
+Protected HTTPS forwarding is removed. Update workflows that use
+`agent-secrets request`, `agent-secrets proxy`, the Unix socket `request`
+operation or the MCP tool `secret_http_request`. If a workflow can give a
+trusted process the actual value, provision a fresh credential as a trusted
+key and explicitly grant the intended UID. Workflows that require the
+credential to stay hidden from the calling process need a separate solution.
+
+Existing protected records stay encrypted and disabled. Only the owner can
+list their redacted metadata and revoke them using the current revision.
+Non-owner lists omit them. The service refuses value retrieval, rotation,
+grant changes and creation under an occupied name. The owner can revoke a
+disabled key to free its name for a new trusted key with a fresh credential.
+Valid historical request audit entries remain readable.
+
+An older daemon that supports forwarding can treat restored protected
+records as usable. Keep restores on Agent Secrets 0.1.4 or later to preserve
+the disabled policy.
+
+When reviewing the installed unit, remove its dependency on
+`network.target` and restrict address families to `AF_UNIX`, as in the
+[packaged unit](../packaging/agent-secrets.service).
 
 ## MCP registration
 
@@ -215,19 +245,19 @@ browser storage is permitted, Hub keeps the verified legacy token in the
 tab's `sessionStorage`. Hub requires owner proof even for listing. In
 passkey mode, only the opaque session is stored there.
 The panel supports listing, audit, creation, rotation, grant changes and
-revocation. As in the CLI, a project label organizes the
+revocation. For legacy protected keys it shows disabled status and offers
+only revocation. As in the CLI, a project label organizes the
 view while access belongs to the numeric Unix UID across all projects.
 
 ### Upgrade a legacy vault
 
 1. Take a consistent pre-activation backup of the legacy vault and its matching
    master key. Preserve it securely for legacy recovery.
-2. Keep the existing installed unit and its `--key-file` path while upgrading
-   the daemon to Agent Secrets 0.1.3 and Hub to 0.4.56. Use the same state
-   directory and preserve its matching master key. Retire older Hub instances
-   before conversion. An old Hub runs with raw local owner authority and can bypass
-   the new Hub session boundary while the vault is open. Keep wrapper
-   failures closed. Never fall back to raw owner requests.
+2. Follow the [daemon-first upgrade order](#upgrade-from-protected-forwarding).
+   Keep the installed unit's `--key-file` path, the same state directory and
+   the matching master key. An old Hub runs with raw local owner authority
+   and can bypass the Hub session boundary while the vault is open. Keep
+   wrapper failures closed. Never fall back to raw owner requests.
 3. Follow [the private owner setup steps](#set-up-as-the-owner) to convert the
    existing entries and grants to passkey mode. Keep the recovery secret and
    verify passkey mode after a failed or lost reply before retrying. Add and
@@ -252,8 +282,5 @@ and rotate affected credentials at their upstream providers.
 
 Use tab logout to revoke one Hub session. Use global lock to revoke all
 sessions and block new agent credential access until an authorized unlock.
-Values already delivered remain exposed to their recipients. A protected
-request already in flight can succeed upstream while the caller receives
-`unavailable` and the audit trail has no record of that success. Check the
-upstream outcome and avoid automatic retries.
+Values already delivered remain exposed to their recipients.
 A restart also leaves a passkey vault locked.

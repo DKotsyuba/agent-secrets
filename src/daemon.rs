@@ -28,15 +28,11 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{
-    proxy,
-    vault::{Vault, hub_request, valid_code, valid_hex},
-};
+use crate::vault::{Vault, hub_request, trusted_put, valid_code, valid_hex};
 
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REVISION: u64 = (1 << 53) - 1;
 
 type Code = &'static str;
@@ -213,7 +209,7 @@ struct RequestObject(Map<String, Value>);
 
 impl<'de> Deserialize<'de> for RequestObject {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        /// Rejects duplicate keys while preserving arbitrary JSON in request bodies.
+        /// Reject duplicate keys before filling optional legacy put fields.
         struct UniqueFields;
 
         impl<'de> Visitor<'de> for UniqueFields {
@@ -236,6 +232,12 @@ impl<'de> Deserialize<'de> for RequestObject {
                     };
                     fields.insert(key, value);
                 }
+                // The old wire shape required these two nulls. Keep one shape
+                // for validation and dispatch, including inside the Hub wrapper.
+                if fields.get("op").and_then(Value::as_str) == Some("put") {
+                    fields.entry("url").or_insert(Value::Null);
+                    fields.entry("method").or_insert(Value::Null);
+                }
                 Ok(RequestObject(fields))
             }
         }
@@ -244,7 +246,7 @@ impl<'de> Deserialize<'de> for RequestObject {
     }
 }
 
-/// Checks the allowed wire fields and their types before dispatching to the vault or proxy.
+/// Checks the allowed wire fields and their types before dispatching to the vault.
 fn validate_request(req: &Value) -> Result<(), Code> {
     let fields = req.as_object().ok_or("invalid_request")?;
     let expected: &[&str] = match req["op"].as_str() {
@@ -259,7 +261,6 @@ fn validate_request(req: &Value) -> Result<(), Code> {
         Some("vault_remove") => &["session", "id"],
         Some("vault_recovery") => &["session", "recovery"],
         Some("env") => &["name"],
-        Some("request") => &["name", "body"],
         Some("rotate") => &["name", "revision", "value"],
         Some("grant") => &["name", "revision", "uids"],
         Some("revoke") => &["name", "revision"],
@@ -339,18 +340,8 @@ fn valid_uids(value: &Value) -> bool {
     })
 }
 
-/// Checks metadata bounds and preflights a protected HTTPS target before any create.
+/// Accept trusted creates only. Legacy endpoint fields must be null.
 fn validate_put(req: &Value) -> Result<(), Code> {
-    let valid_target = match req["mode"].as_str() {
-        Some("protected") => {
-            matches!(req["method"].as_str(), Some("GET" | "POST"))
-                && req["url"]
-                    .as_str()
-                    .is_some_and(|url| url.len() <= 2048 && proxy::validate_url(url))
-        }
-        Some("trusted") => req["url"].is_null() && req["method"].is_null(),
-        _ => false,
-    };
     let valid_project = req["project"].is_null()
         || req["project"].as_str().is_some_and(|slug| {
             (1..=64).contains(&slug.len())
@@ -359,7 +350,7 @@ fn validate_put(req: &Value) -> Result<(), Code> {
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
         });
     let valid_expiry = req["expires_at"].is_null() || req["expires_at"].as_u64().is_some();
-    if valid_target
+    if trusted_put(req)
         && valid_project
         && valid_expiry
         && req["description"]
@@ -387,9 +378,6 @@ async fn with_vault<T: Send + 'static>(
 
 /// Dispatches validated requests and returns a bounded wire reply without diagnostic details.
 async fn dispatch(vault: SharedVault, uid: u32, owner: bool, mut req: Value) -> Zeroizing<Vec<u8>> {
-    if req["op"] == "request" {
-        return dispatch_request(vault, uid, owner, req).await;
-    }
     let result = with_vault(vault, move |vault| {
         let result = vault.apply(uid, owner, &req);
         clear_sensitive(&mut req);
@@ -402,46 +390,6 @@ async fn dispatch(vault: SharedVault, uid: u32, owner: bool, mut req: Value) -> 
     match result {
         Ok(reply) => reply,
         Err(code) => error_reply(code),
-    }
-}
-
-/// Takes an authorization snapshot, forwards outside the vault lock, and audits the result.
-async fn dispatch_request(
-    vault: SharedVault,
-    uid: u32,
-    owner: bool,
-    req: Value,
-) -> Zeroizing<Vec<u8>> {
-    let Some(name) = req["name"].as_str() else {
-        return error_reply("invalid_request");
-    };
-    let name = name.to_owned();
-    let auth_name = name.clone();
-    let auth = with_vault(Arc::clone(&vault), move |vault| {
-        vault.authorize(uid, owner, &auth_name)
-    })
-    .await;
-    let result = match auth {
-        Ok((url, method, value))
-            if method == "POST" || (method == "GET" && req["body"].is_null()) =>
-        {
-            match timeout(
-                REQUEST_TIMEOUT,
-                proxy::forward(&url, &method, &value, &req["body"]),
-            )
-            .await
-            {
-                Ok(result) => result.and_then(|data| success_reply(&data).ok_or("upstream")),
-                Err(_) => Err("upstream"),
-            }
-        }
-        Ok(_) => Err("invalid_request"),
-        Err(code) => Err(code),
-    };
-    let ok = result.is_ok();
-    match with_vault(vault, move |vault| vault.record_request(uid, &name, ok)).await {
-        Ok(()) => result.unwrap_or_else(error_reply),
-        Err(_) => error_reply("unavailable"),
     }
 }
 
@@ -480,7 +428,7 @@ fn success_reply(data: &Value) -> Option<Zeroizing<Vec<u8>>> {
 /// Encodes a wire error from the fixed public vocabulary.
 fn error_reply(code: Code) -> Zeroizing<Vec<u8>> {
     let code = match code {
-        "invalid_request" | "forbidden" | "not_found" | "conflict" | "upstream" | "expired" => code,
+        "invalid_request" | "forbidden" | "not_found" | "conflict" | "expired" => code,
         _ => "unavailable",
     };
     Zeroizing::new(format!("{{\"ok\":false,\"error\":\"{code}\"}}\n").into_bytes())
@@ -491,14 +439,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Exercises the strict top-level grammar while preserving arbitrary request bodies.
+    /// Exercise the strict operation grammar, including the retired request operation.
     #[tokio::test]
     async fn rejects_invalid_request_fields() -> Result<(), Code> {
         for input in [
             &b"{\"op\":\"list\",\"uid\":0}\n"[..],
             b"{\"op\":\"list\",\"op\":\"audit\"}\n",
             b"{\"op\":\"env\",\"name\":\"bad\"}\n",
-            b"{\"op\":\"request\",\"name\":\"KEY\"}\n",
+            b"{\"op\":\"request\",\"name\":\"KEY\",\"body\":null}\n",
             b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":1,\"uids\":[4294967296]}\n",
             b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":9007199254740992,\"uids\":[]}\n",
             b"{\"op\":\"hub\",\"request\":{\"op\":\"list\"}}\n",
@@ -529,11 +477,58 @@ mod tests {
         )
         .await?;
         assert_eq!(grant["uids"], json!([42]));
-        let request = read_request(
-            &b"{\"op\":\"request\",\"name\":\"KEY\",\"body\":{\"arbitrary\":[1,true]}}\n"[..],
-        )
-        .await?;
-        assert_eq!(request["body"], json!({"arbitrary": [1, true]}));
+        Ok(())
+    }
+
+    /// Check new and compatible put frames at both strict wire boundaries.
+    #[tokio::test]
+    async fn puts_allow_only_trusted_with_absent_or_null_endpoints() -> Result<(), Code> {
+        let put = json!({"op":"put","name":"KEY","description":"","project":null,
+            "mode":"trusted","uids":[],"expires_at":null,"value":"test-only"});
+        let mut compatible = put.clone();
+        compatible["url"] = Value::Null;
+        compatible["method"] = Value::Null;
+        for wrapped in [false, true] {
+            let frame = |req: &Value| {
+                if wrapped {
+                    format!("{}\n", json!({"op":"hub","session":null,"request":req}))
+                } else {
+                    format!("{req}\n")
+                }
+            };
+            for req in [&put, &compatible] {
+                let parsed = read_request(frame(req).as_bytes()).await?;
+                let inner = if wrapped {
+                    hub_request(&parsed)?
+                } else {
+                    &parsed
+                };
+                assert_eq!(inner, &compatible);
+            }
+            for (key, value) in [
+                ("url", json!("https://example.invalid")),
+                ("method", json!("POST")),
+                ("mode", json!("protected")),
+                ("mode", Value::Null),
+                ("unknown", Value::Null),
+            ] {
+                let mut bad = put.clone();
+                bad[key] = value;
+                assert_eq!(
+                    read_request(frame(&bad).as_bytes()).await,
+                    Err("invalid_request")
+                );
+            }
+            let mut missing = put.clone();
+            missing
+                .as_object_mut()
+                .ok_or("invalid_request")?
+                .remove("mode");
+            assert_eq!(
+                read_request(frame(&missing).as_bytes()).await,
+                Err("invalid_request")
+            );
+        }
         Ok(())
     }
 

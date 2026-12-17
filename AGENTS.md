@@ -29,7 +29,9 @@ requires owner proof and uses only its explicit operation allowlist.
 
 Keep credentials out of diagnostics, audit, metadata, fixtures and MCP views.
 The trusted CLI runner injects values into the requested command's environment.
-The protected service sends credentials only to the approved HTTPS endpoint.
+Limit daemon communication to Unix sockets. Keep legacy protected records
+encrypted and disabled, with redacted metadata and revocation available only
+to the owner.
 Reserve MCP stdout for protocol traffic. Render normal MCP text with strict
 embedded MiniJinja over small typed views. Preserve execution outcome, exact
 identifiers and recovery information even when rendering fails.

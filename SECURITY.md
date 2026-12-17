@@ -15,13 +15,15 @@ Agent Secrets enforces code and ticket expiry, single use and setup scope.
 Keep both proofs out of logs, URLs, agent transcripts and browser storage.
 Once setup succeeds, the passkey vault starts locked after every restart.
 
-A protected key gives an eligible caller the power to use the approved HTTPS
-endpoint. The approved upstream sees the bearer credential and request and must
-be trusted with both. It also controls the returned data. An eligible caller
-can consume quota, incur costs or trigger provider-side effects. A trusted
-key gives the actual value to an eligible process through the CLI runner, and
-that process, its subprocesses or the account running it can disclose it.
-Restrict grants to accounts you trust with the access each key confers.
+A trusted key gives the actual value to an eligible process through the CLI
+runner. The process, its descendants and the account running it can disclose
+the credential. Exact-value masking on captured stdout and stderr reduces
+accidental disclosure. Restrict grants to accounts and commands you trust with
+the actual value.
+
+The daemon communicates over the local Unix socket. Legacy protected records
+stay encrypted and disabled. Only the owner can list their redacted metadata
+or revoke them. The upgrade never grants access to their stored values.
 
 Protect vault backups and their matching unlock material. A retained legacy
 backup and its master key can expose credentials from before conversion. A
@@ -45,8 +47,7 @@ An open vault serves eligible local callers under the existing UID grants.
 Global lock blocks new access, but cannot undo disclosure or upstream effects.
 
 Keep the legacy Hub token file private and use the token only in a trusted
-Hub session. Treat the loopback proxy token as a temporary credential with
-the authority to use its protected key.
+Hub session.
 
 Report security issues privately to the repository owner. Describe the affected
 entry point, required account or permission, and observed impact using fixtures.

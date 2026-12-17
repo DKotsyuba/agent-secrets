@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.1.4
+
+### Changed
+
+- New keys are trusted. CLI `put` defaults to trusted and accepts
+  `--mode trusted` for compatibility.
+- Existing protected records stay encrypted and disabled. Only the owner can
+  list their redacted metadata or revoke them. Historical request audit
+  entries remain readable.
+- The packaged service uses only Unix sockets.
+
+### Removed
+
+- Protected HTTPS forwarding, the CLI `request` and `proxy` commands, the
+  Unix `request` operation and the `secret_http_request` MCP tool.
+
 ## 0.1.3
 
 ### Added
