@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-17
+
+### Changed
+
+- The trusted CLI runner replaces literal occurrences of supplied secret values
+  with `[REDACTED]` in child stdout and stderr by default.
+
+## 0.1.0 - 2026-12-17
+
 ### Added
 
 - Dedicated Linux secret service with local Unix socket access, owner

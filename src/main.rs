@@ -3,6 +3,7 @@ mod client;
 mod daemon;
 mod proxy;
 mod response;
+mod run_output;
 mod tools;
 mod vault;
 use agent_mcp_delivery::{InstallOptions, install, use_version};
@@ -15,7 +16,6 @@ use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     io::{self, IsTerminal, Read, Write},
-    os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
@@ -126,7 +126,7 @@ enum Commands {
         #[arg(value_parser = parse_name)]
         name: String,
     },
-    /// Run a command as the calling Unix account with trusted secrets in its environment.
+    /// Run with trusted secrets in the child environment and mask matching output.
     Run {
         #[arg(long = "secret", required = true, value_parser = parse_name)]
         secrets: Vec<String>,
@@ -339,7 +339,7 @@ async fn service_cli(req: Result<Value, &'static str>) -> ExitCode {
     }
 }
 
-/// Fetch trusted values for a single child and return its exit status.
+/// Fetch trusted values for a single child and supervise its masked output.
 /// Reject names that can reach the loader or change command lookup before fetching any values.
 async fn run_trusted(names: Vec<String>, argv: Vec<OsString>) -> Result<ExitCode, &'static str> {
     let (program, args) = argv.split_first().ok_or("invalid_request")?;
@@ -363,16 +363,10 @@ async fn run_trusted(names: Vec<String>, argv: Vec<OsString>) -> Result<ExitCode
         secrets.push((name, value));
     }
     let mut command = tokio::process::Command::new(program);
-    command.args(args).kill_on_drop(true);
-    command.envs(secrets.iter().map(|(name, value)| (name, value.as_str())));
-    drop(secrets);
-    let mut child = command.spawn().map_err(|_| "unavailable")?;
-    drop(command);
-    let status = child.wait().await.map_err(|_| "unavailable")?;
-    let code = status.code().or_else(|| status.signal().map(|n| 128 + n));
-    Ok(code
-        .and_then(|n| u8::try_from(n).ok())
-        .map_or(ExitCode::FAILURE, ExitCode::from))
+    command.args(args);
+    run_output::run(command, &secrets)
+        .await
+        .map_err(|_| "unavailable")
 }
 /// Release qualification recorded in the embedded family manifest, so
 /// `doctor` and `get_status` report the same value the release tooling reads.
@@ -461,7 +455,10 @@ async fn main() -> ExitCode {
         }
         Commands::Run { secrets, command } => match run_trusted(secrets, command).await {
             Ok(code) => code,
-            Err(code) => finish_cli(Err(code)),
+            Err(code) => {
+                let _ = writeln!(io::stderr(), "{code}");
+                ExitCode::FAILURE
+            }
         },
         Commands::Proxy { name, port } => finish_cli(proxy::listen(&name, port).await),
         Commands::SelfInstall {

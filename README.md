@@ -8,6 +8,9 @@ per key. The CLI and stdio MCP server connect over a Unix socket.
   to one owner-approved HTTPS URL and method. The service supplies the bearer
   credential to the upstream.
 - **Trusted** keys give a permitted process the actual value in its environment.
+  `agent-secrets run` masks exact injected values in the command's stdout and
+  stderr, including matches split across writes. The default marker is
+  `[REDACTED]`.
   Use this mode only when the process, its descendants and the account running
   it can handle the credential.
 

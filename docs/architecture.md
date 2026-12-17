@@ -72,6 +72,16 @@ changes and excludes values and request payloads.
 The trusted CLI runner is the supported consumer of `env`. The service
 authorizes it by peer UID and key mode, so any process under an eligible UID
 with socket access can read a trusted value using the wire protocol.
+The runner inherits stdin and captures the child's stdout and stderr in
+separate pipes. Each byte stream has its own incremental matcher for all
+nonempty injected values. It retains only a possible match prefix between
+reads and replaces the union of overlapping matches with a marker that cannot
+form an injected value within the marker or across its edges.
+Bounded output queues keep backpressure local to each stream and output
+errors stop the command. After the child exits, each pipe has a cumulative read
+budget. Downstream writes can finish at the reader's pace. This filtering
+protects captured output from accidental exact-value disclosure. The child still receives the actual
+values and runs with the caller's authority.
 
 The authoritative MCP registry is `src/tools/mod.rs` and `schemas/tools.json`
 is its exported snapshot. MCP exposes `get_status`, `list_secrets` and

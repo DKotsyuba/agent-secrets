@@ -54,7 +54,7 @@ or unit syntax check alone cannot establish effective host isolation.
 | `grant NAME --revision N [--uid UID]…` | Replaces the entire UID list and increments the revision. Omit all `--uid` flags to clear agent grants. The value, mode and endpoint stay as configured. |
 | `revoke NAME --revision N` | Removes the key. |
 | `request NAME` | Uses a protected key. Reads JSON on stdin. Empty input means null. For GET, provide null or empty input. |
-| `run --secret NAME [--secret NAME]… -- COMMAND ARGS...` | Runs the command with the named trusted values in its environment. `PATH` and names beginning with `LD_` are reserved. |
+| `run --secret NAME [--secret NAME]… -- COMMAND ARGS...` | Runs the command with the named trusted values in its environment and masks matching stdout and stderr. `PATH` and names beginning with `LD_` are reserved. |
 | `proxy NAME [--port N]` | Exposes a protected key to a loopback client for the lifetime of the proxy. The default port is 0 for OS allocation. |
 | `mcp` | Serves the MCP tools over stdio. |
 
@@ -71,6 +71,36 @@ sent upstream.
 Only launch trusted commands you are willing to give the actual values.
 Those values may be inherited or copied by the child. Keep values out of
 shell arguments, history, logs and transcripts.
+
+`run` replaces exact, nonempty injected values in each original output stream
+with `[REDACTED]` by default. If an injected value could appear within the
+marker or form across its edges, the runner uses `[MASKED]`, or a tab if
+neither bracketed marker is safe.
+It masks substrings, so short values can also change unrelated
+output. Adjacent matches get separate markers and overlapping matches share
+one. It preserves other bytes, including binary data, and inherits stdin as
+provided. The command sees pipes on stdout and stderr, which can change its
+buffering, terminal detection and formatting. Filtering covers each stream
+independently. Encoded, transformed or partial values and values split across
+the two streams can still be disclosed. Files, network traffic, direct terminal
+writes and other channels remain under the command's control.
+
+After both streams drain, `run` returns the child's exit code or 128 plus its
+terminating signal. A downstream broken pipe returns 141. Other output errors
+return 1. After child exit, each pipe has a two-second cumulative budget for
+reads, including pipes with continuing output. If a pipe exhausts its budget,
+output can be incomplete and the runner returns 1 once queued output has
+drained. Time spent waiting for downstream writes does not use this budget.
+
+With no terminal on the three standard descriptors, the command runs in its
+own process group. Background helpers can continue after a normal exit if
+they close both output pipes. The runner stops remaining group members on
+cancellation, output failure or a read budget timeout. With a terminal, the
+command shares the caller's group to preserve terminal input and job control,
+so cleanup targets the direct child. Descendants outside the managed group
+can outlive the runner. On HUP, INT, QUIT or TERM, the runner forwards the
+signal and keeps draining both streams for up to one second before forced
+cleanup, then returns 128 plus the received signal.
 
 A proxy listens on `127.0.0.1:<port>` and accepts `POST /`. Its terminal
 stderr shows the actual URL and a temporary bearer independent of the

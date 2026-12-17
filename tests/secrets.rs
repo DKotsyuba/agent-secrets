@@ -11,7 +11,7 @@
 
 use serde_json::{Value, json};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -142,8 +142,10 @@ impl Fixture {
         self.serve(owner_uid);
     }
 
-    /// Runs a CLI command with optional stdin and captures its bounded fixture output.
+    /// Captures CLI output in private files so large writes cannot fill a fixture pipe.
     fn call(&self, args: &[&str], input: Option<&str>) -> Output {
+        let mut stdout_file = tempfile::tempfile_in(self.root.path()).unwrap();
+        let mut stderr_file = tempfile::tempfile_in(self.root.path()).unwrap();
         let mut process = Process(
             Command::new(BIN)
                 .env_clear()
@@ -155,8 +157,8 @@ impl Fixture {
                 } else {
                     Stdio::null()
                 })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stdout(stdout_file.try_clone().unwrap())
+                .stderr(stderr_file.try_clone().unwrap())
                 .spawn()
                 .unwrap(),
         );
@@ -179,20 +181,10 @@ impl Fixture {
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        process
-            .0
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_end(&mut stdout)
-            .unwrap();
-        process
-            .0
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_end(&mut stderr)
-            .unwrap();
+        stdout_file.rewind().unwrap();
+        stderr_file.rewind().unwrap();
+        stdout_file.read_to_end(&mut stdout).unwrap();
+        stderr_file.read_to_end(&mut stderr).unwrap();
         Output {
             status,
             stdout,
@@ -246,7 +238,7 @@ impl Fixture {
         );
     }
 
-    /// Runs a child that emits the value it received for the trusted credential.
+    /// Checks the injected value inside the child and verifies its printed copy is masked.
     fn assert_trusted_value(&self, value: &str) {
         let output = self.call(
             &[
@@ -256,16 +248,75 @@ impl Fixture {
                 "--",
                 "/bin/sh",
                 "-c",
-                "printf %s \"$QA_TRUSTED\"",
+                "test \"$QA_TRUSTED\" = \"$1\" && printf %s \"$QA_TRUSTED\"",
+                "sh",
+                value,
             ],
             None,
         );
+        assert_no_canaries(&output.stdout);
         assert_no_canaries(&output.stderr);
         assert!(output.status.success(), "trusted child failed");
         assert!(
-            output.stdout == value.as_bytes(),
-            "child received the wrong value"
+            output.stdout == b"[REDACTED]",
+            "trusted child output was not masked"
         );
+    }
+}
+
+/// Checks byte-for-byte output on both streams, stdin forwarding and a nonzero child exit.
+#[test]
+fn cli_run_masks_all_supplied_values_on_both_streams() {
+    let fixture = Fixture::start();
+    for (name, value) in [("QA_TRUSTED", ORIGINAL), ("QA_SECOND", ROTATED)] {
+        fixture.data(&["put", name, "--mode", "trusted"], Some(value));
+    }
+
+    let script = r#"
+        IFS= read -r line || exit 98
+        printf '\377%s:' "$line"
+        printf '%s-' "${QA_TRUSTED%-*}"
+        printf '%s/%s/%s' "${QA_TRUSTED##*-}" "$QA_SECOND" "$QA_TRUSTED"
+        printf '\000%s:' "$line" >&2
+        printf '%s/%s/%s' "$QA_SECOND" "$QA_TRUSTED" "$QA_SECOND" >&2
+        block=0123456789abcdef
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            block=$block$block
+        done
+        for i in 1 2 3 4; do
+            printf '%s%s' "$block" "$QA_TRUSTED"
+            printf '%s%s' "$block" "$QA_SECOND" >&2
+        done
+        exit 37
+    "#;
+    let output = fixture.call(
+        &[
+            "run",
+            "--secret",
+            "QA_TRUSTED",
+            "--secret",
+            "QA_SECOND",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ],
+        Some("ordinary input\n"),
+    );
+    assert_no_canaries(&output.stdout);
+    assert_no_canaries(&output.stderr);
+    assert_eq!(output.status.code(), Some(37));
+
+    let suffix = format!("{}[REDACTED]", "0123456789abcdef".repeat(4096)).repeat(4);
+    let prefix = b"ordinary input:[REDACTED]/[REDACTED]/[REDACTED]";
+    for (actual, first_byte) in [(&output.stdout, 0xff), (&output.stderr, 0)] {
+        let expected = [
+            [first_byte].as_slice(),
+            prefix.as_slice(),
+            suffix.as_bytes(),
+        ]
+        .concat();
+        assert!(*actual == expected, "masked output bytes differ");
     }
 }
 
