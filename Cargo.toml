@@ -1,0 +1,96 @@
+[workspace]
+members = ["xtask"]
+default-members = ["."]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+minijinja = { version = "=2.24.0", default-features = false, features = ["serde", "fuel"] }
+rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "time", "process"] }
+toml = "0.8"
+semver = "1"
+tempfile = "3"
+
+[package]
+name = "agent-secrets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+
+[dependencies]
+clap.workspace = true
+agent-mcp-presentation = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "bab67012f88415827031f34c1d8fac1ebb94f0f8" } # tag presentation-v0.1.0
+agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "1da2084b9e8373e75789ce4d535f0188d0f8112c" } # tag delivery-v0.1.0
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+minijinja.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "signal"] }
+toml.workspace = true
+ring = "=0.17.14"
+fs2 = "0.4"
+zeroize = "1"
+tempfile = "3"
+rustix = { version = "1", features = ["process", "fs", "net"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+
+[dev-dependencies]
+rmcp = { workspace = true, features = ["client", "transport-child-process"] }
+tempfile.workspace = true
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+print_stdout = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints]
+workspace = true
+
+# All integration tests build into one binary; see tests/it/main.rs.
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+# Backtraces keep file/line; dependencies carry no debug info. This keeps test
+# binaries small and links fast. Use `--profile debugging` for full debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true
+
+[profile.debugging.package."*"]
+debug = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
