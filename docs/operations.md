@@ -54,7 +54,7 @@ or unit syntax check alone cannot establish effective host isolation.
 | `grant NAME --revision N [--uid UID]…` | Replaces the entire UID list and increments the revision. Omit all `--uid` flags to clear agent grants. The value, mode and endpoint stay as configured. |
 | `revoke NAME --revision N` | Removes the key. |
 | `request NAME` | Uses a protected key. Reads JSON on stdin. Empty input means null. For GET, provide null or empty input. |
-| `run --secret NAME [--secret NAME]… -- COMMAND ARGS...` | Runs the command with the named trusted values in its environment. |
+| `run --secret NAME [--secret NAME]… -- COMMAND ARGS...` | Runs the command with the named trusted values in its environment. `PATH` and names beginning with `LD_` are reserved. |
 | `proxy NAME [--port N]` | Exposes a protected key to a loopback client for the lifetime of the proxy. The default port is 0 for OS allocation. |
 | `mcp` | Serves the MCP tools over stdio. |
 
