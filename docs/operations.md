@@ -128,6 +128,6 @@ From a private terminal on the Hub host, the owner can retrieve the token with
 `cat ~/.config/agent-secrets/hub.token`. Paste it into the Hub unlock field
 in a trusted same-origin session and lock the panel when finished. Hub keeps
 the token in memory only while unlocked and requires it even for listing.
-The panel supports listing, audit, creation, rotation and revocation. Use the
-owner CLI for grant changes. As in the CLI, a project label organizes the
+The panel supports listing, audit, creation, rotation, grant changes and
+revocation. As in the CLI, a project label organizes the
 view while access belongs to the numeric Unix UID across all projects.
