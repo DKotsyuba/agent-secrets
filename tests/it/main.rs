@@ -6,3 +6,6 @@
 mod delivery;
 #[path = "../protocol.rs"]
 mod protocol;
+#[cfg(target_os = "linux")]
+#[path = "../secrets.rs"]
+mod secrets;

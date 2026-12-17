@@ -3,10 +3,12 @@ use minijinja::{AutoEscape, Environment, UndefinedBehavior};
 use serde::Serialize;
 use std::io::{self, Write};
 
+/// Process-wide environment for the closed set of product templates.
 pub struct Templates {
     env: Environment<'static>,
 }
 impl Templates {
+    /// Load trusted templates before the server admits work.
     pub fn new(entries: &[(&'static str, &'static str)]) -> Result<Self, &'static str> {
         let mut env = Environment::empty();
         env.set_undefined_behavior(UndefinedBehavior::Strict);
@@ -23,23 +25,41 @@ impl Templates {
         }
         Ok(Self { env })
     }
+    /// Render a view with the default 8 KiB page cap.
     pub fn render<T: Serialize>(&self, name: &str, view: &T) -> Result<String, &'static str> {
-        let mut writer = Limit(Vec::new());
+        self.render_limited(name, view, 8192)
+    }
+
+    /// Render a view privately and discard all output on error or budget overflow.
+    pub fn render_limited<T: Serialize>(
+        &self,
+        name: &str,
+        view: &T,
+        limit: usize,
+    ) -> Result<String, &'static str> {
+        let mut writer = Limit {
+            bytes: Vec::new(),
+            limit,
+        };
         self.env
             .get_template(name)
             .map_err(|_| "template_missing")?
             .render_captured_to(view, &mut writer)
             .map_err(|_| "presentation_failed")?;
-        String::from_utf8(writer.0).map_err(|_| "presentation_encoding")
+        String::from_utf8(writer.bytes).map_err(|_| "presentation_encoding")
     }
 }
-struct Limit(Vec<u8>);
+/// Private UTF-8 staging buffer with a per-response byte ceiling.
+struct Limit {
+    bytes: Vec<u8>,
+    limit: usize,
+}
 impl Write for Limit {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.0.len().saturating_add(bytes.len()) > 8192 {
+        if self.bytes.len().saturating_add(bytes.len()) > self.limit {
             return Err(io::Error::other("response limit"));
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {

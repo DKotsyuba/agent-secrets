@@ -1,0 +1,4 @@
+{{ outcome }} {{ code }}{% if name %} {{ name }}{% endif %}{{ "\n" -}}
+{% if uncertain %}
+The endpoint may have received this request. Check its state before repeating the request.
+{% endif %}

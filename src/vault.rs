@@ -1,0 +1,958 @@
+//! Service-owned, authenticated storage. Only the daemon supplies caller identity.
+//! Each operation opens the current snapshot under the lifetime lock. Plaintext
+//! entries are dropped after the operation, including on a failed replacement.
+
+use ring::{
+    aead,
+    rand::{SecureRandom, SystemRandom},
+};
+use rustix::fs::{self, AtFlags, CWD, Mode, OFlags, ResolveFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{self, Read, Write},
+    os::{fd::AsFd, unix::fs::MetadataExt},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const DATA: &str = "vault.bin";
+const LOCK: &str = "vault.lock";
+const FORMAT: &[u8] = b"agent-secrets/v1";
+const MAX_REVISION: u64 = (1 << 53) - 1;
+const MAX_AUDIT: usize = 200;
+const MAX_ENTRIES_BYTES: usize = 8 * 1024 * 1024;
+// Separate space for the bounded audit, envelope, nonce and authentication tag.
+const MAX_FILE: usize = MAX_ENTRIES_BYTES + 64 * 1024;
+const INVALID: &str = "invalid_request";
+const UNAVAILABLE: &str = "unavailable";
+const FORBIDDEN: &str = "forbidden";
+
+/// Converts all local failures to one wire code without exposing paths or input.
+fn unavailable<T>(_: T) -> &'static str {
+    UNAVAILABLE
+}
+
+/// Reads a required field. Nullable fields still have to appear in the object.
+fn field<'a, T: Deserialize<'a>>(req: &'a Value, key: &str) -> Result<T, &'static str> {
+    T::deserialize(req.get(key).ok_or(INVALID)?).map_err(|_| INVALID)
+}
+
+/// Returns whole Unix seconds or refuses access if the clock is before the epoch.
+fn now() -> Result<u64, &'static str> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(unavailable)?
+        .as_secs())
+}
+
+/// Checks the exact identifier alphabet used for storage and audit names.
+fn valid_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A bearer must survive HTTP header handling byte-for-byte, so a reflected
+/// token still matches what the proxy redacts. Trusted values never enter HTTP.
+fn valid_credential(mode: &str, value: &str) -> bool {
+    (1..=8192).contains(&value.len())
+        && match mode {
+            "protected" => value.bytes().all(|b| b.is_ascii_graphic()),
+            "trusted" => !value.contains(char::is_control),
+            _ => false,
+        }
+}
+
+/// Validate a new credential against the key's immutable mode.
+fn credential<'a>(req: &'a Value, mode: &str) -> Result<&'a str, &'static str> {
+    let value: &str = field(req, "value")?;
+    if !valid_credential(mode, value) {
+        return Err(INVALID);
+    }
+    Ok(value)
+}
+
+/// Accepts only an explicit array of at most 64 unsigned kernel UIDs.
+fn grants(req: &Value) -> Result<Vec<u32>, &'static str> {
+    let values = req.get("uids").and_then(Value::as_array).ok_or(INVALID)?;
+    if values.len() > 64 {
+        return Err(INVALID);
+    }
+    field(req, "uids")
+}
+
+/// The entire allowlist for list replies. Project never participates in access.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    name: String,
+    description: String,
+    project: Option<String>,
+    mode: String,
+    url: Option<String>,
+    method: Option<String>,
+    uids: Vec<u32>,
+    expires_at: Option<u64>,
+    revision: u64,
+}
+
+impl Metadata {
+    /// Validates storage invariants. The daemon checks proxy URL policy before put.
+    fn from_put(req: &Value, name: &str, revision: u64) -> Result<Self, &'static str> {
+        let meta = Self {
+            name: name.to_owned(),
+            description: field(req, "description")?,
+            project: field(req, "project")?,
+            mode: field(req, "mode")?,
+            url: field(req, "url")?,
+            method: field(req, "method")?,
+            uids: grants(req)?,
+            expires_at: field(req, "expires_at")?,
+            revision,
+        };
+        if meta.description.len() > 512
+            || meta.project.as_ref().is_some_and(|p| {
+                !(1..=64).contains(&p.len())
+                    || !p
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+        {
+            return Err(INVALID);
+        }
+        match (
+            meta.mode.as_str(),
+            meta.url.as_deref(),
+            meta.method.as_deref(),
+        ) {
+            ("trusted", None, None) => {}
+            ("protected", Some(url), Some("GET" | "POST"))
+                if url.len() <= 2048
+                    && url.starts_with("https://")
+                    && url.len() > "https://".len()
+                    && !url.contains(|c: char| c.is_control() || c.is_whitespace()) => {}
+            _ => return Err(INVALID),
+        }
+        Ok(meta)
+    }
+
+    /// Expiration is inclusive, in Unix seconds.
+    fn expired(&self, at: u64) -> bool {
+        self.expires_at.is_some_and(|expiry| at >= expiry)
+    }
+}
+
+/// Private snapshot record. Only metadata can cross the list boundary.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    metadata: Metadata,
+    value: String,
+}
+
+impl Drop for Entry {
+    /// Clear the owned value on removal and at the end of each operation.
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
+/// Audit fields are independent of request and response payloads.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Audit {
+    at: u64,
+    uid: u32,
+    op: String,
+    name: Option<String>,
+    ok: bool,
+}
+
+/// The high-water mark survives deletion of the last entry.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    revision: u64,
+    entries: Vec<Entry>,
+    audit: VecDeque<Audit>,
+}
+
+/// Only the value or the grant list can be replaced in place.
+enum Change<'a> {
+    Rotate(&'a str),
+    Grant(Vec<u32>),
+    Revoke,
+}
+
+impl State {
+    /// Records a recognized operation, retaining only validated names and outcomes.
+    fn record(&mut self, at: u64, uid: u32, op: &str, name: &str, ok: bool) {
+        let name = (valid_name(name)
+            && (ok || self.entries.iter().any(|e| e.metadata.name == name)))
+        .then(|| name.to_owned());
+        self.audit.push_front(Audit {
+            at,
+            uid,
+            op: op.to_owned(),
+            name,
+            ok,
+        });
+        self.audit.truncate(MAX_AUDIT);
+    }
+
+    /// Resolve a live grant before checking the intended use of a credential.
+    fn access(&self, uid: u32, owner: bool, name: &str, at: u64) -> Result<&Entry, &'static str> {
+        if !valid_name(name) {
+            return Err(INVALID);
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.metadata.name == name)
+            .ok_or(if owner { "not_found" } else { FORBIDDEN })?;
+        if !owner && !entry.metadata.uids.contains(&uid) {
+            return Err(FORBIDDEN);
+        }
+        if entry.metadata.expired(at) {
+            return Err("expired");
+        }
+        Ok(entry)
+    }
+
+    /// Apply an owner mutation to this candidate snapshot. The caller discards
+    /// the candidate if it would make listing or future audits impossible.
+    fn mutate(&mut self, op: &str, name: &str, req: &Value) -> Result<Value, &'static str> {
+        let index = self.entries.iter().position(|e| e.metadata.name == name);
+        let next = self.revision.checked_add(1).filter(|n| *n <= MAX_REVISION);
+        if op == "put" {
+            let revision = next.ok_or(UNAVAILABLE)?;
+            let metadata = Metadata::from_put(req, name, revision)?;
+            let value = credential(req, &metadata.mode)?;
+            if index.is_some() {
+                return Err("conflict");
+            }
+            self.entries.push(Entry {
+                metadata,
+                value: value.to_owned(),
+            });
+            self.revision = revision;
+        } else {
+            let revision: u64 = field(req, "revision")?;
+            if !(1..=MAX_REVISION).contains(&revision) {
+                return Err(INVALID);
+            }
+            let index = index.ok_or("not_found")?;
+            let entry = &mut self.entries[index];
+            let change = match op {
+                "rotate" => Change::Rotate(credential(req, &entry.metadata.mode)?),
+                "grant" => Change::Grant(grants(req)?),
+                "revoke" => Change::Revoke,
+                _ => return Err(INVALID),
+            };
+            if entry.metadata.revision != revision {
+                return Err("conflict");
+            }
+            match change {
+                Change::Rotate(value) => {
+                    self.revision = next.ok_or(UNAVAILABLE)?;
+                    entry.value.zeroize();
+                    entry.value.push_str(value);
+                }
+                Change::Grant(uids) => {
+                    self.revision = next.ok_or(UNAVAILABLE)?;
+                    entry.metadata.uids = uids;
+                }
+                Change::Revoke => {
+                    self.entries.remove(index);
+                    return Ok(json!({"name": name}));
+                }
+            }
+            entry.metadata.revision = self.revision;
+        }
+        Ok(json!({"name": name}))
+    }
+
+    /// Keep a full owner list within the wire budget even as revisions grow.
+    fn fits(&self) -> Result<bool, &'static str> {
+        let metadata: Vec<_> = self.entries.iter().map(|e| &e.metadata).collect();
+        let reserve = 16 * metadata.len();
+        Ok(
+            serde_json::to_vec(&metadata).map_err(unavailable)?.len() + reserve + 32 <= 1024 * 1024
+                && Zeroizing::new(serde_json::to_vec(&self.entries).map_err(unavailable)?).len()
+                    + reserve
+                    <= MAX_ENTRIES_BYTES,
+        )
+    }
+}
+
+/// Open without following any symlink, including in the configured path.
+/// Nonblocking open keeps a substituted FIFO from hanging startup.
+fn open_path(dir: impl AsFd, path: &Path, flags: OFlags) -> io::Result<File> {
+    let mode = if flags.contains(OFlags::CREATE) {
+        Mode::RUSR | Mode::WUSR
+    } else {
+        Mode::empty()
+    };
+    Ok(fs::openat2(
+        dir,
+        path,
+        flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        mode,
+        ResolveFlags::NO_SYMLINKS,
+    )?
+    .into())
+}
+
+/// Check the opened inode, including ownership, permissions and alias count.
+fn private_file(dir: impl AsFd, path: &Path, flags: OFlags) -> io::Result<File> {
+    let file = open_path(dir, path, flags)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
+        || meta.nlink() != 1
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+/// Pin a service-owned 0700 directory, creating only the final component.
+fn directory(path: &Path) -> io::Result<File> {
+    let flags = OFlags::DIRECTORY | OFlags::RDONLY;
+    let dir = match open_path(CWD, path, flags) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent = open_path(CWD, parent, flags)?;
+            let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            fs::mkdirat(&parent, name, Mode::RWXU)?;
+            parent.sync_all()?;
+            open_path(&parent, Path::new(name), flags)?
+        }
+        result => result?,
+    };
+    let meta = dir.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o700 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(dir)
+}
+
+/// Exclusive owner of one encrypted snapshot and its persistent lock inode.
+pub(crate) struct Vault {
+    dir: File,
+    _lock: File,
+    key: aead::LessSafeKey,
+}
+
+impl Vault {
+    /// Lock, then authenticate existing state or durably initialize a new vault.
+    /// A surviving lock file prevents treating lost data as an empty vault.
+    pub(crate) fn open(state_dir: &Path, key_file: &Path) -> Result<Self, &'static str> {
+        let mut file = private_file(CWD, key_file, OFlags::RDONLY).map_err(unavailable)?;
+        let mut raw = Zeroizing::new([0u8; 32]);
+        if file.metadata().map_err(unavailable)?.len() != 32 {
+            return Err(UNAVAILABLE);
+        }
+        file.read_exact(&mut *raw).map_err(unavailable)?;
+        let key = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &*raw).map_err(unavailable)?;
+        let dir = directory(state_dir).map_err(unavailable)?;
+        let lock_path = Path::new(LOCK);
+        let (lock, fresh) = match private_file(
+            &dir,
+            lock_path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+        ) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (
+                private_file(&dir, lock_path, OFlags::RDWR).map_err(unavailable)?,
+                false,
+            ),
+            Err(_) => return Err(UNAVAILABLE),
+        };
+        fs2::FileExt::try_lock_exclusive(&lock).map_err(unavailable)?;
+        if lock.metadata().map_err(unavailable)?.len() != 0 {
+            return Err(UNAVAILABLE);
+        }
+        let vault = Self {
+            dir,
+            _lock: lock,
+            key: aead::LessSafeKey::new(key),
+        };
+        match private_file(&vault.dir, Path::new(DATA), OFlags::RDONLY) {
+            Ok(file) => {
+                vault.decrypt(file)?;
+            }
+            Err(e) if fresh && e.kind() == io::ErrorKind::NotFound => {
+                vault.save(&State::default())?
+            }
+            Err(_) => return Err(UNAVAILABLE),
+        }
+        Ok(vault)
+    }
+
+    /// Read bounded nonce || ciphertext || tag and authenticate before parsing.
+    fn decrypt(&self, file: File) -> Result<State, &'static str> {
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.take(MAX_FILE as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(unavailable)?;
+        if bytes.len() > MAX_FILE {
+            return Err(UNAVAILABLE);
+        }
+        let (nonce, data) = bytes
+            .split_at_mut_checked(aead::NONCE_LEN)
+            .ok_or(UNAVAILABLE)?;
+        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).map_err(unavailable)?;
+        let plain = self
+            .key
+            .open_in_place(nonce, aead::Aad::from(FORMAT), data)
+            .map_err(unavailable)?;
+        serde_json::from_slice(plain).map_err(unavailable)
+    }
+
+    /// Recheck the file and its authentication on every operation.
+    fn load(&self) -> Result<State, &'static str> {
+        self.decrypt(private_file(&self.dir, Path::new(DATA), OFlags::RDONLY).map_err(unavailable)?)
+    }
+
+    /// Seal with a fresh OS-random nonce before touching the filesystem.
+    fn save(&self, state: &State) -> Result<(), &'static str> {
+        let mut bytes = Zeroizing::new(serde_json::to_vec(state).map_err(unavailable)?);
+        let mut nonce = [0u8; aead::NONCE_LEN];
+        SystemRandom::new().fill(&mut nonce).map_err(unavailable)?;
+        self.key
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(FORMAT),
+                &mut *bytes,
+            )
+            .map_err(unavailable)?;
+        if bytes.len() + nonce.len() > MAX_FILE {
+            return Err(UNAVAILABLE);
+        }
+        self.replace(&nonce, &bytes).map_err(unavailable)
+    }
+
+    /// Sync ciphertext before the atomic rename and the directory afterwards.
+    /// Use the pinned directory for all paths, even if an ancestor is renamed.
+    fn replace(&self, nonce: &[u8], ciphertext: &[u8]) -> io::Result<()> {
+        let temp = format!(".vault-{nonce:02x?}");
+        let path = Path::new(&temp);
+        let mut file = private_file(
+            &self.dir,
+            path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        )?;
+        let mut write = || -> io::Result<()> {
+            file.write_all(nonce)?;
+            file.write_all(ciphertext)?;
+            file.sync_all()?;
+            fs::renameat(&self.dir, path, &self.dir, DATA)?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            fs::unlinkat(&self.dir, path, AtFlags::empty())?;
+            return Err(e);
+        }
+        self.dir.sync_all()
+    }
+
+    /// Execute a non-proxy operation and persist its outcome before releasing data.
+    pub(crate) fn apply(
+        &mut self,
+        uid: u32,
+        owner: bool,
+        req: &Value,
+    ) -> Result<Value, &'static str> {
+        let op: &str = field(req, "op")?;
+        let fields = match op {
+            "list" | "audit" => 1,
+            "env" => 2,
+            "revoke" => 3,
+            "rotate" | "grant" => 4,
+            "put" => 10,
+            _ => return Err(INVALID),
+        };
+        let mut state = self.load()?;
+        let at = now()?;
+        let name = req.get("name").and_then(Value::as_str).unwrap_or_default();
+        let mut result = if req.as_object().is_none_or(|o| o.len() != fields)
+            || (fields > 1 && !valid_name(name))
+        {
+            Err(INVALID)
+        } else {
+            match op {
+                "list" => {
+                    let metadata: Vec<_> = state
+                        .entries
+                        .iter()
+                        .map(|e| &e.metadata)
+                        .filter(|m| owner || (m.uids.contains(&uid) && !m.expired(at)))
+                        .collect();
+                    serde_json::to_value(metadata).map_err(unavailable)
+                }
+                "env" => state.access(uid, owner, name, at).and_then(|entry| {
+                    if entry.metadata.mode != "trusted" {
+                        return Err(FORBIDDEN);
+                    }
+                    Ok(json!({"value": entry.value}))
+                }),
+                _ if !owner => Err(FORBIDDEN),
+                "audit" => serde_json::to_value(&state.audit).map_err(unavailable),
+                _ => state.mutate(op, name, req),
+            }
+        };
+        if result.is_ok() && matches!(op, "put" | "rotate" | "grant") && !state.fits()? {
+            state = self.load()?;
+            result = Err(UNAVAILABLE);
+        }
+        let audit_name = if matches!(result, Err(INVALID)) || (!owner && op != "env") {
+            ""
+        } else {
+            name
+        };
+        state.record(at, uid, op, audit_name, result.is_ok());
+        self.save(&state)?;
+        result
+    }
+
+    /// Release a protected credential only to the daemon's fixed-endpoint proxy.
+    /// The daemon records both refusals and completed upstream calls separately.
+    pub(crate) fn authorize(
+        &mut self,
+        uid: u32,
+        owner: bool,
+        name: &str,
+    ) -> Result<(String, String, Zeroizing<String>), &'static str> {
+        let state = self.load()?;
+        let entry = state.access(uid, owner, name, now()?)?;
+        let meta = &entry.metadata;
+        if meta.mode != "protected" {
+            return Err(FORBIDDEN);
+        }
+        if !valid_credential(&meta.mode, &entry.value) {
+            return Err(UNAVAILABLE);
+        }
+        Ok((
+            meta.url.clone().ok_or(UNAVAILABLE)?,
+            meta.method.clone().ok_or(UNAVAILABLE)?,
+            Zeroizing::new(entry.value.clone()),
+        ))
+    }
+
+    /// Persist only the proxy outcome. The daemon passes an empty name for
+    /// malformed requests, and no body or upstream data crosses this boundary.
+    pub(crate) fn record_request(
+        &mut self,
+        uid: u32,
+        name: &str,
+        ok: bool,
+    ) -> Result<(), &'static str> {
+        let mut state = self.load()?;
+        state.record(now()?, uid, "request", name, ok);
+        self.save(&state)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Assertions on controlled local fixtures"
+)]
+mod tests {
+    use super::*;
+    use std::{
+        fs::{self as disk, Permissions},
+        os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+        path::PathBuf,
+    };
+
+    /// Create a private state directory containing a synthetic raw key.
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let key = dir.path().join("key");
+        File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&key)
+            .unwrap()
+            .write_all(&[17; 32])
+            .unwrap();
+        (dir, key)
+    }
+
+    /// A complete protected create request with one permitted agent.
+    fn put() -> Value {
+        json!({
+            "op":"put", "name":"SERVICE_TOKEN", "description":"test only",
+            "project":"project-a", "mode":"protected", "url":"https://example.invalid/v1",
+            "method":"POST", "uids":[42], "expires_at":null, "value":"fixture-canary"
+        })
+    }
+
+    /// A trusted key with an optional Unix expiry.
+    fn trusted(name: &str, expires: Option<u64>) -> Value {
+        json!({
+            "op":"put", "name":name, "description":"", "project":null,
+            "mode":"trusted", "url":null, "method":null, "uids":[42],
+            "expires_at":expires, "value":"env-canary"
+        })
+    }
+
+    /// Enforce mode, UID and expiry before releasing a credential.
+    #[test]
+    fn access_is_per_key_and_mode() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let list = json!({"op":"list"});
+        let env = json!({"op":"env", "name":"SERVICE_TOKEN"});
+        assert_eq!(vault.apply(42, false, &put()), Err(FORBIDDEN));
+        assert_eq!(
+            vault.apply(1, true, &put()).unwrap(),
+            json!({"name":"SERVICE_TOKEN"})
+        );
+        assert_eq!(vault.apply(1, true, &put()), Err("conflict"));
+        assert_eq!(vault.apply(42, false, &env), Err(FORBIDDEN));
+        assert_eq!(vault.apply(1, true, &env), Err(FORBIDDEN));
+        assert_eq!(
+            vault.authorize(43, false, "SERVICE_TOKEN").err(),
+            Some(FORBIDDEN)
+        );
+        assert_eq!(vault.authorize(43, false, "UNKNOWN").err(), Some(FORBIDDEN));
+        assert_eq!(vault.authorize(1, true, "UNKNOWN").err(), Some("not_found"));
+        let (url, method, value) = vault.authorize(42, false, "SERVICE_TOKEN").unwrap();
+        assert_eq!(url, "https://example.invalid/v1");
+        assert_eq!(method, "POST");
+        assert_eq!(*value, "fixture-canary");
+        let mut expected = put();
+        let fields = expected.as_object_mut().unwrap();
+        fields.remove("op");
+        fields.remove("value");
+        expected["revision"] = json!(1);
+        assert_eq!(vault.apply(42, false, &list).unwrap(), json!([expected]));
+        assert_eq!(vault.apply(43, false, &list).unwrap(), json!([]));
+
+        vault.apply(1, true, &trusted("ALLOWED", None)).unwrap();
+        vault.apply(1, true, &trusted("EXPIRED", Some(0))).unwrap();
+        let mut expired = put();
+        expired["name"] = json!("OLD");
+        expired["expires_at"] = json!(0);
+        vault.apply(1, true, &expired).unwrap();
+        let allowed = json!({"op":"env","name":"ALLOWED"});
+        assert_eq!(
+            vault.apply(42, false, &allowed).unwrap(),
+            json!({"value":"env-canary"})
+        );
+        assert_eq!(vault.apply(43, false, &allowed), Err(FORBIDDEN));
+        assert_eq!(vault.authorize(1, true, "ALLOWED").err(), Some(FORBIDDEN));
+        for (uid, owner) in [(1, true), (42, false)] {
+            assert_eq!(
+                vault.apply(uid, owner, &json!({"op":"env","name":"EXPIRED"})),
+                Err("expired")
+            );
+            assert_eq!(vault.authorize(uid, owner, "OLD").err(), Some("expired"));
+        }
+        assert_eq!(
+            vault
+                .apply(42, false, &list)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            vault
+                .apply(1, true, &list)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    /// Header normalization must never turn a stored bearer into a different
+    /// visible token, even when loading an older, authenticated snapshot.
+    #[test]
+    fn protected_tokens_must_be_visible_ascii() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let bad = [
+            " padded",
+            "padded ",
+            "a\tb",
+            "a\u{7f}",
+            "café",
+            "\u{a0}padded",
+        ];
+        for value in bad {
+            let mut create = put();
+            create["value"] = json!(value);
+            assert_eq!(vault.apply(1, true, &create), Err(INVALID));
+        }
+        vault.apply(1, true, &put()).unwrap();
+        for value in bad {
+            let rotate = json!({"op":"rotate","name":"SERVICE_TOKEN","revision":1,"value":value});
+            assert_eq!(vault.apply(1, true, &rotate), Err(INVALID));
+        }
+        assert_eq!(
+            *vault.authorize(42, false, "SERVICE_TOKEN").unwrap().2,
+            "fixture-canary"
+        );
+        let mut old = vault.load().unwrap();
+        for value in bad {
+            old.entries[0].value = value.to_owned();
+            vault.save(&old).unwrap();
+            assert_eq!(
+                vault.authorize(42, false, "SERVICE_TOKEN").err(),
+                Some(UNAVAILABLE)
+            );
+        }
+        let mut create = trusted("ENV", None);
+        create["value"] = json!(" café ");
+        vault.apply(1, true, &create).unwrap();
+        let env = json!({"op":"env", "name":"ENV"});
+        assert_eq!(
+            vault.apply(42, false, &env).unwrap(),
+            json!({"value":" café "})
+        );
+        let rotate = json!({"op":"rotate","name":"ENV","revision":2,"value":" café 2 "});
+        vault.apply(1, true, &rotate).unwrap();
+        assert_eq!(
+            vault.apply(42, false, &env).unwrap(),
+            json!({"value":" café 2 "})
+        );
+    }
+
+    /// Replacing grants preserves the target and value. Recreate never revives
+    /// a stale grant, rotation or revoke, including across restart.
+    #[test]
+    fn mutations_require_the_current_revision() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        vault.apply(1, true, &put()).unwrap();
+        let name = "SERVICE_TOKEN";
+        let grant = json!({"op":"grant","name":name,"revision":1,"uids":[43]});
+        let rotate = json!({"op":"rotate","name":name,"revision":2,"value":"new-canary"});
+        let revoke = json!({"op":"revoke","name":name,"revision":4});
+        for request in [&grant, &rotate, &revoke, &json!({"op":"audit"})] {
+            assert_eq!(vault.apply(42, false, request), Err(FORBIDDEN));
+        }
+        assert_eq!(vault.apply(1, true, &grant).unwrap(), json!({"name":name}));
+        assert_eq!(vault.authorize(42, false, name).err(), Some(FORBIDDEN));
+        let (url, method, value) = vault.authorize(43, false, name).unwrap();
+        assert_eq!(url, "https://example.invalid/v1");
+        assert_eq!(method, "POST");
+        assert_eq!(*value, "fixture-canary");
+        assert_eq!(vault.apply(1, true, &grant), Err("conflict"));
+        vault.apply(1, true, &rotate).unwrap();
+        assert_eq!(*vault.authorize(43, false, name).unwrap().2, "new-canary");
+        vault
+            .apply(
+                1,
+                true,
+                &json!({"op":"grant","name":name,"revision":3,"uids":[]}),
+            )
+            .unwrap();
+        assert_eq!(vault.authorize(43, false, name).err(), Some(FORBIDDEN));
+        assert!(vault.authorize(1, true, name).is_ok());
+        vault.apply(1, true, &revoke).unwrap();
+        assert_eq!(vault.authorize(1, true, name).err(), Some("not_found"));
+        drop(vault);
+        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        vault.apply(1, true, &put()).unwrap();
+        for request in [&grant, &rotate, &revoke] {
+            assert_eq!(vault.apply(1, true, request), Err("conflict"));
+        }
+        assert_eq!(
+            vault.apply(1, true, &json!({"op":"list"})).unwrap()[0]["revision"],
+            5
+        );
+    }
+
+    /// Check wire types before persistence, especially in public metadata fields.
+    #[test]
+    fn malformed_fields_are_never_projected_or_audited() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        for (key, bad) in [
+            ("name", json!("bad")),
+            ("name", json!("A".repeat(65))),
+            ("description", json!({"value":"fixture-canary"})),
+            ("description", json!("a".repeat(513))),
+            ("project", json!("x/y")),
+            ("project", json!("")),
+            ("mode", json!({"trusted": null})),
+            ("mode", json!("trusted")),
+            ("method", json!("PUT")),
+            ("url", json!("http://example.invalid")),
+            ("url", Value::Null),
+            ("uids", json!([4294967296u64])),
+            ("uids", json!(vec![1; 65])),
+            ("uids", json!(["42"])),
+            ("expires_at", json!(1.5)),
+            ("value", json!("")),
+            ("value", json!("a\nb")),
+            ("value", json!("x".repeat(8193))),
+            ("revision", json!(1)),
+        ] {
+            let mut request = put();
+            request[key] = bad;
+            assert_eq!(vault.apply(1, true, &request), Err(INVALID));
+        }
+        let mut missing = put();
+        missing.as_object_mut().unwrap().remove("expires_at");
+        missing["token"] = json!("fixture-canary");
+        assert_eq!(vault.apply(1, true, &missing), Err(INVALID));
+        assert_eq!(
+            vault.apply(1, true, &json!({"op":"get","name":"SERVICE_TOKEN"})),
+            Err(INVALID)
+        );
+        assert_eq!(
+            vault.apply(1, true, &json!({"op":"list"})).unwrap(),
+            json!([])
+        );
+        let mut boundary = put();
+        boundary["value"] = json!("x".repeat(8192));
+        boundary["description"] = json!("a".repeat(512));
+        boundary["uids"] = json!((0..64).collect::<Vec<u32>>());
+        vault.apply(1, true, &boundary).unwrap();
+        for bad in [
+            json!({"op":"grant","name":"SERVICE_TOKEN","revision":1,"uids":[-1]}),
+            json!({"op":"grant","name":"SERVICE_TOKEN","revision":1,"uids":[],"mode":"trusted"}),
+            json!({"op":"rotate","name":"SERVICE_TOKEN","revision":1,"value":"\n"}),
+            json!({"op":"rotate","name":"SERVICE_TOKEN","revision":"1","value":"fixture-canary"}),
+            json!({"op":"env","name":"SERVICE_TOKEN","uid":42}),
+        ] {
+            assert_eq!(vault.apply(1, true, &bad), Err(INVALID));
+        }
+        let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
+        assert!(!audit.to_string().contains("fixture-canary"));
+        assert!(
+            audit
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["ok"] == true || e["name"].is_null())
+        );
+    }
+
+    /// Persist only the latest audit events, newest first, across a restart.
+    #[test]
+    fn audit_is_bounded_and_contains_only_event_metadata() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let mut state = State::default();
+        for uid in 0..=200 {
+            state.record(123, uid, "list", "", true);
+        }
+        vault.save(&state).unwrap();
+        vault.apply(1, true, &put()).unwrap();
+        vault
+            .apply(
+                1,
+                true,
+                &json!({"op":"grant","name":"SERVICE_TOKEN","revision":1,"uids":[]}),
+            )
+            .unwrap();
+        vault.record_request(42, "SERVICE_TOKEN", false).unwrap();
+        vault.record_request(43, "invalid-canary", false).unwrap();
+        drop(vault);
+        let mut vault = Vault::open(dir.path(), &key).unwrap();
+        let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
+        assert_eq!(audit.as_array().unwrap().len(), MAX_AUDIT);
+        assert!(audit[0]["name"].is_null());
+        assert_eq!(
+            audit[1],
+            json!({"at":audit[1]["at"],"uid":42,"op":"request","name":"SERVICE_TOKEN","ok":false})
+        );
+        assert_eq!(audit[2]["op"], "grant");
+        assert_eq!(audit[3]["op"], "put");
+        assert_eq!(audit[4]["uid"], 200);
+        assert!(!audit.to_string().contains("canary"));
+    }
+
+    /// Exercise the lock and authenticated snapshot against actual private files.
+    #[test]
+    fn encrypted_storage_rejects_reentry_wrong_keys_and_damage() {
+        let (dir, key) = fixture();
+        let state_dir = dir.path().join("state");
+        let mut vault = Vault::open(&state_dir, &key).unwrap();
+        let path = state_dir.join(DATA);
+        vault.apply(1, true, &put()).unwrap();
+        assert!(Vault::open(&state_dir, &key).is_err());
+        let mut bytes = disk::read(&path).unwrap();
+        assert!(
+            !bytes
+                .windows(b"fixture-canary".len())
+                .any(|w| w == b"fixture-canary")
+        );
+        let snapshot = vault.load().unwrap();
+        vault.save(&snapshot).unwrap();
+        assert_ne!(
+            &bytes[..aead::NONCE_LEN],
+            &disk::read(&path).unwrap()[..aead::NONCE_LEN]
+        );
+        drop(vault);
+        disk::write(&key, [18; 32]).unwrap();
+        assert!(Vault::open(&state_dir, &key).is_err());
+        disk::write(&key, [17; 32]).unwrap();
+        let mut vault = Vault::open(&state_dir, &key).unwrap();
+        bytes[aead::NONCE_LEN] ^= 1;
+        disk::write(&path, &bytes).unwrap();
+        assert_eq!(
+            vault.authorize(42, false, "SERVICE_TOKEN").err(),
+            Some(UNAVAILABLE)
+        );
+        assert_eq!(vault.apply(1, true, &put()), Err(UNAVAILABLE));
+        drop(vault);
+        assert!(Vault::open(&state_dir, &key).is_err());
+        assert_eq!(disk::read(&path).unwrap(), bytes);
+        disk::write(&path, [0; 8]).unwrap();
+        assert!(Vault::open(&state_dir, &key).is_err());
+        disk::remove_file(&path).unwrap();
+        assert!(Vault::open(&state_dir, &key).is_err());
+    }
+
+    /// Refuse unsafe permissions, aliases and wrongly sized keys.
+    #[test]
+    fn file_permissions_and_links_are_checked() {
+        let (dir, key) = fixture();
+        for len in [31, 33] {
+            disk::write(&key, vec![17; len]).unwrap();
+            assert!(Vault::open(dir.path(), &key).is_err());
+        }
+        disk::write(&key, [17; 32]).unwrap();
+        disk::set_permissions(&key, Permissions::from_mode(0o640)).unwrap();
+        assert!(Vault::open(dir.path(), &key).is_err());
+        disk::set_permissions(&key, Permissions::from_mode(0o600)).unwrap();
+        disk::set_permissions(dir.path(), Permissions::from_mode(0o750)).unwrap();
+        assert!(Vault::open(dir.path(), &key).is_err());
+        disk::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&key, &alias).unwrap();
+        assert!(Vault::open(dir.path(), &alias).is_err());
+        drop(Vault::open(dir.path(), &key).unwrap());
+        let data = dir.path().join(DATA);
+        disk::set_permissions(&data, Permissions::from_mode(0o644)).unwrap();
+        assert!(Vault::open(dir.path(), &key).is_err());
+        disk::set_permissions(&data, Permissions::from_mode(0o600)).unwrap();
+        disk::hard_link(&data, dir.path().join("extra")).unwrap();
+        assert!(Vault::open(dir.path(), &key).is_err());
+    }
+}

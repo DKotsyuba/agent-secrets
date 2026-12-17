@@ -1,0 +1,516 @@
+//! Linux Unix-socket transport and kernel UID authentication for the vault.
+
+use std::{
+    fmt, fs,
+    io::{self, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+            net::SocketAddr,
+        },
+    },
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor},
+};
+use serde_json::{Map, Value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::Semaphore,
+    time::timeout,
+};
+use zeroize::Zeroizing;
+
+use crate::{proxy, vault::Vault};
+
+const MAX_LINE: usize = 1024 * 1024;
+const MAX_CONNECTIONS: usize = 32;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_REVISION: u64 = (1 << 53) - 1;
+
+type Code = &'static str;
+type SharedVault = Arc<Mutex<Vault>>;
+
+/// Opens the private vault before publishing its socket and bounds concurrent connections.
+pub(crate) async fn serve(
+    socket: &Path,
+    state_dir: &Path,
+    key_file: &Path,
+    owner_uid: u32,
+) -> Result<(), Code> {
+    let service_uid = rustix::process::geteuid().as_raw();
+    SocketAddr::from_pathname(socket).map_err(|_| "unavailable")?;
+    let socket_name = socket.file_name().ok_or("unavailable")?;
+    let socket_dir = resolve_dir(parent_dir(socket), service_uid)?;
+    let socket = socket_dir.join(socket_name);
+    SocketAddr::from_pathname(&socket).map_err(|_| "unavailable")?;
+    let socket_metadata = fs::metadata(&socket_dir).map_err(|_| "unavailable")?;
+    if socket_metadata.uid() != service_uid || socket_metadata.mode() & 0o022 != 0 {
+        return Err("unavailable");
+    }
+    let state_dir = private_state_dir(state_dir, service_uid)?;
+    if state_dir == socket_dir {
+        return Err("unavailable");
+    }
+    let vault = Arc::new(Mutex::new(Vault::open(&state_dir, key_file)?));
+    let listener = bind_socket(&socket_dir, &socket, service_uid).await?;
+
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let permit = Arc::clone(&slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| "unavailable")?;
+        let (stream, _) = listener.accept().await.map_err(|_| "unavailable")?;
+        let vault = Arc::clone(&vault);
+        tokio::spawn(async move {
+            handle_connection(stream, vault, owner_uid).await;
+            drop(permit);
+        });
+    }
+}
+
+/// Resolves a relative filename against the current directory when it has no parent.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Checks the canonical path from the root down for directory substitution by other UIDs.
+/// A sticky ancestor protects its next component through that component's verified owner.
+fn resolve_dir(path: &Path, service_uid: u32) -> Result<PathBuf, Code> {
+    let path = path.canonicalize().map_err(|_| "unavailable")?;
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    while let Some(ancestor) = ancestors.pop() {
+        let meta = fs::symlink_metadata(ancestor).map_err(|_| "unavailable")?;
+        if !meta.is_dir()
+            || (meta.uid() != 0 && meta.uid() != service_uid)
+            || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+        {
+            return Err("unavailable");
+        }
+    }
+    Ok(path)
+}
+
+/// Creates the state directory with private permissions or verifies an existing one.
+fn private_state_dir(path: &Path, service_uid: u32) -> Result<PathBuf, Code> {
+    let name = path.file_name().ok_or("unavailable")?;
+    let path = resolve_dir(parent_dir(path), service_uid)?.join(name);
+    match fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err("unavailable"),
+    }
+    let meta = fs::symlink_metadata(&path).map_err(|_| "unavailable")?;
+    if !meta.is_dir() || meta.uid() != service_uid || meta.mode() & 0o777 != 0o700 {
+        return Err("unavailable");
+    }
+    Ok(path)
+}
+
+/// Serializes startup in this directory and publishes a pre-permissioned socket atomically.
+async fn bind_socket(dir: &Path, socket: &Path, service_uid: u32) -> Result<UnixListener, Code> {
+    let dir = fs::File::open(dir).map_err(|_| "unavailable")?;
+    fs2::FileExt::try_lock_exclusive(&dir).map_err(|_| "unavailable")?;
+
+    match fs::symlink_metadata(socket) {
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == service_uid => {
+            match timeout(IO_TIMEOUT, UnixStream::connect(socket)).await {
+                Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+                _ => return Err("unavailable"),
+            }
+            let current = fs::symlink_metadata(socket).map_err(|_| "unavailable")?;
+            if (current.dev(), current.ino()) != (meta.dev(), meta.ino()) {
+                return Err("unavailable");
+            }
+            fs::remove_file(socket).map_err(|_| "unavailable")?;
+        }
+        Ok(_) => return Err("unavailable"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err("unavailable"),
+    }
+
+    // Bind under a private directory so the initial umask cannot grant connection access.
+    let staging = tempfile::Builder::new()
+        .prefix(".s")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent_dir(socket))
+        .map_err(|_| "unavailable")?;
+    // The fd path keeps the bind address short even when the real directory is deeply nested.
+    let staging_dir = fs::File::open(staging.path()).map_err(|_| "unavailable")?;
+    let staged = PathBuf::from(format!("/proc/self/fd/{}/s", staging_dir.as_raw_fd()));
+    let listener = UnixListener::bind(&staged).map_err(|_| "unavailable")?;
+    let staged = staging.path().join("s");
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o660)).map_err(|_| "unavailable")?;
+    fs::hard_link(staged, socket).map_err(|_| "unavailable")?;
+    Ok(listener)
+}
+
+/// Handles one connection using only the kernel peer UID for attribution.
+async fn handle_connection(mut stream: UnixStream, vault: SharedVault, owner_uid: u32) {
+    let reply = match stream.peer_cred() {
+        Ok(cred) => match timeout(IO_TIMEOUT, read_request(&mut stream)).await {
+            Ok(Ok(req)) => dispatch(vault, cred.uid(), cred.uid() == owner_uid, req).await,
+            Ok(Err(code)) => error_reply(code),
+            Err(_) => error_reply("invalid_request"),
+        },
+        Err(_) => error_reply("unavailable"),
+    };
+    let _ = timeout(IO_TIMEOUT, stream.write_all(&reply)).await;
+}
+
+/// Reads exactly one bounded UTF-8 JSON frame, including its terminating newline.
+async fn read_request(reader: impl AsyncRead + Unpin) -> Result<Value, Code> {
+    let mut reader = BufReader::new(reader).take(MAX_LINE as u64);
+    let mut bytes = Zeroizing::new(Vec::new());
+    reader
+        .read_until(b'\n', &mut bytes)
+        .await
+        .map_err(|_| "invalid_request")?;
+    if bytes.pop() != Some(b'\n') {
+        return Err("invalid_request");
+    }
+    let line = std::str::from_utf8(&bytes).map_err(|_| "invalid_request")?;
+    let RequestObject(fields) = serde_json::from_str(line).map_err(|_| "invalid_request")?;
+    let req = Value::Object(fields);
+    validate_request(&req)?;
+    Ok(req)
+}
+
+/// Decodes a top-level object with unique field names, including the operation discriminator.
+struct RequestObject(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for RequestObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// Rejects duplicate keys while preserving arbitrary JSON in request bodies.
+        struct UniqueFields;
+
+        impl<'de> Visitor<'de> for UniqueFields {
+            type Value = RequestObject;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a request object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                let mut fields = Map::new();
+                while let Some((key, value)) = access.next_entry()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate request field"));
+                    }
+                }
+                Ok(RequestObject(fields))
+            }
+        }
+
+        deserializer.deserialize_map(UniqueFields)
+    }
+}
+
+/// Checks the allowed wire fields and their types before dispatching to the vault or proxy.
+fn validate_request(req: &Value) -> Result<(), Code> {
+    let fields = req.as_object().ok_or("invalid_request")?;
+    let expected: &[&str] = match req["op"].as_str() {
+        Some("list" | "audit") => &[],
+        Some("env") => &["name"],
+        Some("request") => &["name", "body"],
+        Some("rotate") => &["name", "revision", "value"],
+        Some("grant") => &["name", "revision", "uids"],
+        Some("revoke") => &["name", "revision"],
+        Some("put") => &[
+            "name",
+            "description",
+            "project",
+            "mode",
+            "url",
+            "method",
+            "uids",
+            "expires_at",
+            "value",
+        ],
+        _ => return Err("invalid_request"),
+    };
+    if fields.len() != expected.len() + 1 || expected.iter().any(|key| !fields.contains_key(*key)) {
+        return Err("invalid_request");
+    }
+    if fields.contains_key("name") && !req["name"].as_str().is_some_and(valid_name) {
+        return Err("invalid_request");
+    }
+    if fields.contains_key("revision")
+        && !req["revision"]
+            .as_u64()
+            .is_some_and(|rev| rev <= MAX_REVISION)
+    {
+        return Err("invalid_request");
+    }
+    if fields.contains_key("value")
+        && !req["value"]
+            .as_str()
+            .is_some_and(|value| value.len() <= 8192 && !value.chars().any(char::is_control))
+    {
+        return Err("invalid_request");
+    }
+    if fields.contains_key("uids") && !valid_uids(&req["uids"]) {
+        return Err("invalid_request");
+    }
+    if req["op"] == "put" {
+        validate_put(req)?;
+    }
+    Ok(())
+}
+
+/// Accepts the global uppercase ASCII key format, with a 64-byte maximum.
+fn valid_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 64
+        && bytes.next().is_some_and(|byte| byte.is_ascii_uppercase())
+        && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// Accepts at most 64 Linux UIDs represented as unsigned JSON integers.
+fn valid_uids(value: &Value) -> bool {
+    value.as_array().is_some_and(|uids| {
+        uids.len() <= 64
+            && uids
+                .iter()
+                .all(|uid| uid.as_u64().is_some_and(|uid| u32::try_from(uid).is_ok()))
+    })
+}
+
+/// Checks metadata bounds and preflights a protected HTTPS target before any create.
+fn validate_put(req: &Value) -> Result<(), Code> {
+    let valid_target = match req["mode"].as_str() {
+        Some("protected") => {
+            matches!(req["method"].as_str(), Some("GET" | "POST"))
+                && req["url"]
+                    .as_str()
+                    .is_some_and(|url| url.len() <= 2048 && proxy::validate_url(url))
+        }
+        Some("trusted") => req["url"].is_null() && req["method"].is_null(),
+        _ => false,
+    };
+    let valid_project = req["project"].is_null()
+        || req["project"].as_str().is_some_and(|slug| {
+            (1..=64).contains(&slug.len())
+                && slug
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        });
+    let valid_expiry = req["expires_at"].is_null() || req["expires_at"].as_u64().is_some();
+    if valid_target
+        && valid_project
+        && valid_expiry
+        && req["description"]
+            .as_str()
+            .is_some_and(|description| description.len() <= 512)
+    {
+        Ok(())
+    } else {
+        Err("invalid_request")
+    }
+}
+
+/// Runs one local vault transaction on the blocking pool with the vault mutex held.
+async fn with_vault<T: Send + 'static>(
+    vault: SharedVault,
+    operation: impl FnOnce(&mut Vault) -> Result<T, Code> + Send + 'static,
+) -> Result<T, Code> {
+    tokio::task::spawn_blocking(move || {
+        let mut vault = vault.lock().map_err(|_| "unavailable")?;
+        operation(&mut vault)
+    })
+    .await
+    .map_err(|_| "unavailable")?
+}
+
+/// Dispatches validated requests and returns a bounded wire reply without diagnostic details.
+async fn dispatch(vault: SharedVault, uid: u32, owner: bool, req: Value) -> Zeroizing<Vec<u8>> {
+    if req["op"] == "request" {
+        return dispatch_request(vault, uid, owner, req).await;
+    }
+    let result = with_vault(vault, move |vault| vault.apply(uid, owner, &req)).await;
+    match result.and_then(|data| success_reply(&data).ok_or("unavailable")) {
+        Ok(reply) => reply,
+        Err(code) => error_reply(code),
+    }
+}
+
+/// Takes an authorization snapshot, forwards outside the vault lock, and audits the result.
+async fn dispatch_request(
+    vault: SharedVault,
+    uid: u32,
+    owner: bool,
+    req: Value,
+) -> Zeroizing<Vec<u8>> {
+    let Some(name) = req["name"].as_str() else {
+        return error_reply("invalid_request");
+    };
+    let name = name.to_owned();
+    let auth_name = name.clone();
+    let auth = with_vault(Arc::clone(&vault), move |vault| {
+        vault.authorize(uid, owner, &auth_name)
+    })
+    .await;
+    let result = match auth {
+        Ok((url, method, value))
+            if method == "POST" || (method == "GET" && req["body"].is_null()) =>
+        {
+            match timeout(
+                REQUEST_TIMEOUT,
+                proxy::forward(&url, &method, &value, &req["body"]),
+            )
+            .await
+            {
+                Ok(result) => result.and_then(|data| success_reply(&data).ok_or("upstream")),
+                Err(_) => Err("upstream"),
+            }
+        }
+        Ok(_) => Err("invalid_request"),
+        Err(code) => Err(code),
+    };
+    let ok = result.is_ok();
+    match with_vault(vault, move |vault| vault.record_request(uid, &name, ok)).await {
+        Ok(()) => result.unwrap_or_else(error_reply),
+        Err(_) => error_reply("unavailable"),
+    }
+}
+
+/// Holds one serialized reply and leaves room for the line terminator.
+struct ReplyBuffer(Zeroizing<Vec<u8>>);
+
+impl Write for ReplyBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_LINE - 1 - self.0.len() {
+            return Err(io::Error::other("reply exceeds wire limit"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Encodes a success envelope and stops serialization at the wire limit.
+fn success_reply(data: &Value) -> Option<Zeroizing<Vec<u8>>> {
+    /// Success payload with the operation's data in its original JSON shape.
+    #[derive(Serialize)]
+    struct Success<'a> {
+        ok: bool,
+        data: &'a Value,
+    }
+
+    let mut buffer = ReplyBuffer(Zeroizing::new(Vec::new()));
+    serde_json::to_writer(&mut buffer, &Success { ok: true, data }).ok()?;
+    buffer.0.push(b'\n');
+    Some(buffer.0)
+}
+
+/// Encodes a wire error from the fixed public vocabulary.
+fn error_reply(code: Code) -> Zeroizing<Vec<u8>> {
+    let code = match code {
+        "invalid_request" | "forbidden" | "not_found" | "conflict" | "upstream" | "expired" => code,
+        _ => "unavailable",
+    };
+    Zeroizing::new(format!("{{\"ok\":false,\"error\":\"{code}\"}}\n").into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Exercises the strict top-level grammar while preserving arbitrary request bodies.
+    #[tokio::test]
+    async fn rejects_invalid_request_fields() -> Result<(), Code> {
+        for input in [
+            &b"{\"op\":\"list\",\"uid\":0}\n"[..],
+            b"{\"op\":\"list\",\"op\":\"audit\"}\n",
+            b"{\"op\":\"env\",\"name\":\"bad\"}\n",
+            b"{\"op\":\"request\",\"name\":\"KEY\"}\n",
+            b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":1,\"uids\":[4294967296]}\n",
+            b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":9007199254740992,\"uids\":[]}\n",
+        ] {
+            assert_eq!(read_request(input).await, Err("invalid_request"));
+        }
+
+        let grant = read_request(
+            &b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":1,\"uids\":[42]}\n"[..],
+        )
+        .await?;
+        assert_eq!(grant["uids"], json!([42]));
+        let request = read_request(
+            &b"{\"op\":\"request\",\"name\":\"KEY\",\"body\":{\"arbitrary\":[1,true]}}\n"[..],
+        )
+        .await?;
+        assert_eq!(request["body"], json!({"arbitrary": [1, true]}));
+        Ok(())
+    }
+
+    /// Includes the terminator in the byte budget in both directions.
+    #[tokio::test]
+    async fn enforces_wire_limit() -> Result<(), Code> {
+        let mut frame = b"{\"op\":\"list\"}".to_vec();
+        frame.resize(MAX_LINE - 1, b' ');
+        frame.push(b'\n');
+        assert_eq!(read_request(frame.as_slice()).await?, json!({"op": "list"}));
+        frame.insert(MAX_LINE - 1, b' ');
+        assert_eq!(read_request(frame.as_slice()).await, Err("invalid_request"));
+        assert_eq!(
+            read_request(&b"{\"op\":\"list\"}"[..]).await,
+            Err("invalid_request")
+        );
+
+        let overhead = success_reply(&json!("")).ok_or("unavailable")?.len();
+        let data = Value::String("x".repeat(MAX_LINE - overhead));
+        assert_eq!(success_reply(&data).ok_or("unavailable")?.len(), MAX_LINE);
+        let data = Value::String("x".repeat(MAX_LINE - overhead + 1));
+        assert!(success_reply(&data).is_none());
+        Ok(())
+    }
+
+    /// Protects an active listener and non-socket files while reclaiming a stale socket.
+    #[tokio::test]
+    async fn publishes_socket_without_replacing_active_or_foreign_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let staging = match std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP") {
+            Some(dir) => tempfile::Builder::new().prefix("s").tempdir_in(dir)?,
+            None => tempfile::Builder::new().prefix("s").tempdir()?,
+        };
+        let dir = staging.path();
+        let path = dir.join("s");
+        let uid = rustix::process::geteuid().as_raw();
+
+        fs::write(&path, b"fixture")?;
+        assert!(bind_socket(dir, &path, uid).await.is_err());
+        assert_eq!(fs::read(&path)?, b"fixture");
+        fs::remove_file(&path)?;
+
+        let listener = bind_socket(dir, &path, uid).await?;
+        assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o660);
+        assert!(bind_socket(dir, &path, uid).await.is_err());
+        let (probe, _) = listener.accept().await?;
+        drop(probe);
+        let client = UnixStream::connect(&path).await?;
+        let (peer, _) = listener.accept().await?;
+        assert_eq!(peer.peer_cred()?.uid(), uid);
+        drop(client);
+        drop(peer);
+        drop(listener);
+
+        let _listener = bind_socket(dir, &path, uid).await?;
+        let _client = UnixStream::connect(&path).await?;
+        Ok(())
+    }
+}
