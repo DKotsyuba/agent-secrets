@@ -191,6 +191,9 @@ impl Project {
             }
         }
         integration_tests_included(&self.root)?;
+        if self.root.join(".git").exists() {
+            run(&self.root, "sh", &["xtask/check-bridge-only.sh"])?;
+        }
         println!("standard: structural checks passed (not a semantic or security certificate)");
         Ok(())
     }

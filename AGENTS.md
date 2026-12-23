@@ -7,6 +7,9 @@ Read [architecture.md](docs/architecture.md) for behavior and
 ## Workflow
 
 `cargo xtask check` is the full non-mutating gate. It requires cargo-nextest.
+Its `standard check` step also runs `xtask/check-bridge-only.sh`, which refuses
+tracked code that writes text into an agent session without Agent Bridge;
+reviewed exceptions live in `bridge-only.allow`.
 Set `XTASK_TEST_TMPFS=0` to keep test temporaries off tmpfs. With prepared
 dependencies, use `cargo nextest run -p agent-secrets --offline --locked` for
 iteration. Add each new `tests/*.rs` as a module of `tests/it/main.rs`.
