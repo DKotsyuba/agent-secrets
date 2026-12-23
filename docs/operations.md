@@ -148,6 +148,10 @@ These programs do not work with a key: programs with their own certificate store
 or without proxy support, programs that speak only HTTP/2, APIs that sign requests
 with the key and anything that is not HTTP. They send the marker or fail to connect.
 
+The runner connects directly to every host that is on no list of the run's keys, and
+to every port other than 443. Such a host receives the marker, usually answers that
+the key is invalid, and there is neither a 403 nor an audit record.
+
 If a request is refused, the program sees HTTP 403 with `agent_secrets_refused` and
 a reason. The audit shows the same refusal. Only the owner can change the allowed
 hosts, the body permission and the grants. Changes apply to the next request.
@@ -160,11 +164,14 @@ not start.
 With no terminal on the three standard descriptors, the command runs in its own
 process group. Background helpers can continue after a normal exit, but their
 markers no longer work. With a terminal, the command shares the caller's group to
-preserve terminal input and job control. On HUP, INT, QUIT or TERM, the runner
-forwards the signal, waits up to one second, kills what is left of the command or
-its group and returns 128 plus the received signal. This also applies to Ctrl-C in
-an interactive program. Descendants outside the managed group can outlive the
-runner.
+preserve terminal input and job control. The terminal then sends Ctrl-C and Ctrl-\
+to the command itself. The runner ignores INT and QUIT, waits for the command and
+returns its status, so an interactive program can handle them and go on.
+
+On HUP or TERM, and without a terminal also on INT or QUIT, the runner forwards the
+signal, waits up to one second, kills what is left of the command or its group and
+returns 128 plus the received signal. Descendants outside the managed group can
+outlive the runner.
 
 ## Upgrade from protected forwarding
 
@@ -219,15 +226,16 @@ the new service.
    in the [packaged unit](../packaging/agent-secrets.service). Keep the other
    restrictions. Check that the service account can reach DNS and TCP port 443.
 2. Install the binary, restart the service and unlock the vault.
-3. Set the allowed hosts of every key. Until then a request with its marker gets a
-   403. Add the body permission only where an API needs it.
+3. Set the allowed hosts of every key. Until then its marker reaches the host
+   unchanged. Add the body permission only where an API needs it.
 4. Programs that need the value itself, such as those that sign requests, cannot
    use Agent Secrets. Provide their credentials in another way.
 
 The first recorded use, or the first key with allowed hosts, adds fields that
 0.1.4 refuses to load. Take a [consistent backup](#backup-and-restore) before
 the upgrade. Returning to 0.1.4 means restoring that backup, which discards
-later changes.
+later changes. A vault with more than about 1,580 keys with full 512-byte
+descriptions no longer fits the reply to `list`. Revoke unused keys first.
 
 ## MCP registration
 

@@ -889,11 +889,13 @@ impl Vault {
             match state.access(uid, owner, name, at) {
                 Ok(entry) => domains.push(entry.metadata.domains.clone()),
                 Err(reason) => {
+                    // Invented names could push real uses out of the log.
+                    let known = state.entries.iter().any(|e| e.metadata.name == *name);
                     state.record_use(Audit {
                         at,
                         uid,
                         op: "run".to_owned(),
-                        name: Some(name.clone()),
+                        name: known.then(|| name.clone()),
                         reason: Some(reason.to_owned()),
                         ..Audit::default()
                     });

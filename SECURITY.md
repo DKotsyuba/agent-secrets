@@ -24,9 +24,12 @@ keys narrow rights at the provider.
 
 An allowed host is trusted with the value. The service masks the value in responses
 in its raw, percent-encoded, JSON-escaped and Basic forms, but cannot recognize
-other transformations. Do not allow a host that stores request data and shows it
-through another host, and grant the body permission sparingly. Responses may contain
-other credentials that the host issues. The service does not hide those.
+other transformations. Masking covers only the keys of the current run. If a host
+stores a value, a later run without that key can read it there in clear, also from
+the same host. Do not give the body permission for hosts that return stored content,
+such as notes, files, issues or logs, and do not allow a host that shows request data
+through another host. Responses may contain other credentials that the host issues.
+The service does not hide those.
 
 The service accepts requests over the local Unix socket and opens connections only
 to allowed hosts. Its certificate authority exists in memory and is trusted only by

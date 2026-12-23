@@ -623,3 +623,64 @@ async fn killed_runner_releases_its_run() {
     .await
     .expect("killed runner deadline");
 }
+
+/// On a terminal, Ctrl-C belongs to the command: one that handles it keeps running, and
+/// one that does not ends the run with the status of the signal.
+#[tokio::test]
+async fn terminal_interrupt_is_left_to_the_command() {
+    use serde_json::json;
+
+    let reply = json!({"ok":true,"data":{"run":"00","ca":"","keys":[
+        {"name":"KEY","marker":"marker","domains":[]}
+    ]}});
+    // Some shells end `read` when a trapped signal arrives.
+    let handles = "trap 'echo caught' INT; echo ready; \
+        until [ \"$line\" = end ]; do read -r line && echo \"got $line\"; done; exit 7";
+    let ordinary = "echo ready; exec sleep 30";
+    for (command, status) in [(handles, 7), (ordinary, 130)] {
+        let (_dir, path, listener) = fixture_socket();
+        // `script` runs its command on a new pseudo-terminal and returns its status.
+        let line = "exec \"$RUNNER\" run --secret KEY -- /bin/sh -c \"$COMMAND\"";
+        let mut script = tokio::process::Command::new("script")
+            .args(["-q", "-e", "-c", line, "/dev/null"])
+            .env("SHELL", "/bin/sh")
+            .env("RUNNER", binary())
+            .env("COMMAND", command)
+            .env("AGENT_SECRETS_SOCKET", &path)
+            .env(
+                "AGENT_SECRETS_SERVER_UID",
+                rustix::process::geteuid().as_raw().to_string(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut lease = BufReader::new(socket);
+            lease.read_line(&mut String::new()).await.unwrap();
+            let reply = format!("{reply}\n");
+            lease.get_mut().write_all(reply.as_bytes()).await.unwrap();
+
+            let mut keys = script.stdin.take().unwrap();
+            let mut screen = BufReader::new(script.stdout.take().unwrap()).lines();
+            let mut wait_for = async |text: &str| {
+                while !screen.next_line().await.unwrap().unwrap().contains(text) {}
+            };
+            wait_for("ready").await;
+            keys.write_all(b"\x03").await.unwrap();
+            if status == 7 {
+                wait_for("caught").await;
+                // Longer than the grace period after a forwarded signal.
+                tokio::time::sleep(Duration::from_millis(1300)).await;
+                keys.write_all(b"more\n").await.unwrap();
+                wait_for("got more").await;
+                keys.write_all(b"end\n").await.unwrap();
+            }
+            assert_eq!(script.wait().await.unwrap().code(), Some(status));
+        })
+        .await
+        .expect("terminal deadline");
+    }
+}

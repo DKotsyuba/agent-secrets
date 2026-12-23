@@ -12,14 +12,11 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use ring::{
-    hmac,
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::rand::{SecureRandom, SystemRandom};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, kill_process_group};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     convert::Infallible,
     env,
     ffi::OsString,
@@ -27,7 +24,10 @@ use std::{
     io::{self, IsTerminal, Write},
     os::unix::process::ExitStatusExt,
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -36,14 +36,18 @@ use tokio::{
     net::{TcpListener, TcpStream, UnixStream},
     process::{Child, Command},
     signal::unix::{Signal as SignalStream, SignalKind, signal},
-    sync::Semaphore,
-    task::JoinSet,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::{AbortHandle, JoinSet},
     time::{Instant, sleep, sleep_until, timeout},
 };
 
 const STOP_LIMIT: Duration = Duration::from_secs(1);
-/// Connections of the child at one time.
+/// Tunnels of the child at one time.
 const MAX_CONNECTIONS: usize = 256;
+/// Connections that have not shown the token. Every local account can open them.
+const MAX_STRANGERS: usize = 64;
+/// Time for the head of a request.
+const HEAD_LIMIT: Duration = Duration::from_secs(5);
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 const USER: &str = "agent-secrets";
 /// Variables that hold the runner's proxy URL.
@@ -96,9 +100,10 @@ struct Gate {
     run: String,
     /// Hosts that the service handles, fixed when the run opens.
     hosts: HashSet<String>,
-    key: hmac::Key,
-    /// Authentication code of the only valid credentials.
-    credentials: hmac::Tag,
+    /// The only valid user and token.
+    credentials: String,
+    /// One permit for each tunnel that may still be opened.
+    slots: Arc<Semaphore>,
 }
 
 impl Runner {
@@ -136,12 +141,11 @@ impl Runner {
             .fill(&mut token)
             .map_err(|_| "unavailable")?;
         let token: String = token.iter().map(|b| format!("{b:02x}")).collect();
-        let key = hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
-            .map_err(|_| "unavailable")?;
         let bundle =
             bundle(data["ca"].as_str().ok_or("unavailable")?).map_err(|_| "unavailable")?;
 
-        let url = format!("http://{USER}:{token}@127.0.0.1:{port}");
+        let credentials = format!("{USER}:{token}");
+        let url = format!("http://{credentials}@127.0.0.1:{port}");
         env.extend(PROXY_VARS.map(|name| (name.to_owned(), url.clone().into())));
         env.extend(BUNDLE_VARS.map(|name| (name.to_owned(), bundle.path().into())));
         env.push(("NODE_USE_ENV_PROXY".to_owned(), "1".into()));
@@ -152,8 +156,8 @@ impl Runner {
                 endpoint,
                 run: data["run"].as_str().ok_or("unavailable")?.to_owned(),
                 hosts,
-                credentials: hmac::sign(&key, format!("{USER}:{token}").as_bytes()),
-                key,
+                credentials,
+                slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             }),
             env,
             _lease: lease,
@@ -176,30 +180,33 @@ impl Runner {
             .kill_on_drop(true);
         let child = command.spawn()?;
         tokio::select! {
-            code = supervise(child, isolated, changes, interrupts.recv()) => code,
+            code = supervise(child, isolated, changes, interrupts.recv(isolated)) => code,
             () = self.serve() => Ok(ExitCode::FAILURE),
         }
     }
 
-    /// Accept connections until dropped.
+    /// Accept connections until dropped. Strangers cannot take the place of the child:
+    /// a new connection replaces the oldest one that has not shown the token.
     async fn serve(&self) {
-        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let mut connections = JoinSet::new();
+        let mut strangers: VecDeque<(AbortHandle, Arc<AtomicBool>)> = VecDeque::new();
         loop {
-            let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
-                return;
-            };
-            while connections.try_join_next().is_some() {}
             let Ok((stream, _)) = self.listener.accept().await else {
                 // Out of descriptors, for example. The child may free some.
                 sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            let gate = Arc::clone(&self.gate);
-            connections.spawn(async move {
-                gate.serve(stream).await;
-                drop(slot);
-            });
+            while connections.try_join_next().is_some() {}
+            strangers.retain(|(task, known)| !task.is_finished() && !known.load(Ordering::Relaxed));
+            if strangers.len() >= MAX_STRANGERS
+                && let Some((oldest, known)) = strangers.pop_front()
+                && !known.swap(true, Ordering::Relaxed)
+            {
+                oldest.abort();
+            }
+            let known = Arc::new(AtomicBool::new(false));
+            let served = Arc::clone(&self.gate).serve(stream, Arc::clone(&known));
+            strangers.push_back((connections.spawn(served), known));
         }
     }
 }
@@ -213,12 +220,10 @@ fn bundle(ca: &str) -> io::Result<NamedTempFile> {
     let mut text = String::new();
     for root in rustls_native_certs::load_native_certs().certs {
         text.push_str("-----BEGIN CERTIFICATE-----\n");
-        let mut encoded = STANDARD.encode(root);
-        while !encoded.is_empty() {
-            let rest = encoded.split_off(encoded.len().min(64));
-            text.push_str(&encoded);
+        // 48 bytes fill one line of 64 characters.
+        for line in root.chunks(48) {
+            text.push_str(&STANDARD.encode(line));
             text.push('\n');
-            encoded = rest;
         }
         text.push_str("-----END CERTIFICATE-----\n");
     }
@@ -251,13 +256,15 @@ enum Tunnel {
 }
 
 impl Gate {
-    async fn serve(self: Arc<Self>, stream: TcpStream) {
+    /// Serve one connection. `known` is set once it has shown the token.
+    async fn serve(self: Arc<Self>, stream: TcpStream, known: Arc<AtomicBool>) {
         let _ = stream.set_nodelay(true);
         let tunnel = Arc::new(std::sync::Mutex::new(None));
         let service = service_fn(|mut req: Request<Incoming>| {
             let (gate, tunnel) = (Arc::clone(&self), Arc::clone(&tunnel));
+            let known = Arc::clone(&known);
             async move {
-                let response = match gate.connect(&req).await {
+                let response = match gate.connect(&req, &known).await {
                     Ok(target) => {
                         let upgrade = hyper::upgrade::on(&mut req);
                         if let Ok(mut tunnel) = tunnel.lock() {
@@ -272,12 +279,12 @@ impl Gate {
         });
         let served = hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(CONNECT_LIMIT)
+            .header_read_timeout(HEAD_LIMIT)
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades()
             .await;
         let tunnel = tunnel.lock().ok().and_then(|mut tunnel| tunnel.take());
-        let (Ok(()), Some((upgrade, target))) = (served, tunnel) else {
+        let (Ok(()), Some((upgrade, (target, _slot)))) = (served, tunnel) else {
             return;
         };
         let Ok(client) = upgrade.await else {
@@ -298,12 +305,20 @@ impl Gate {
             .and_then(|value| value.to_str().ok()?.split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
             .and_then(|(_, token)| STANDARD.decode(token.trim()).ok())
-            .is_some_and(|given| hmac::verify(&self.key, &given, self.credentials.as_ref()).is_ok())
+            .is_some_and(|given| {
+                let wanted = self.credentials.as_bytes();
+                let pairs = given.iter().zip(wanted);
+                given.len() == wanted.len() && pairs.fold(0, |all, (a, b)| all | (a ^ b)) == 0
+            })
     }
 
     /// Authenticate before anything else, then connect to the service for its hosts
-    /// and directly for all others.
-    async fn connect(&self, req: &Request<Incoming>) -> Result<Tunnel, Response<Full<Bytes>>> {
+    /// and directly for all others. The permit lasts as long as the tunnel.
+    async fn connect(
+        &self,
+        req: &Request<Incoming>,
+        known: &AtomicBool,
+    ) -> Result<(Tunnel, Option<OwnedSemaphorePermit>), Response<Full<Bytes>>> {
         if !self.authorized(req) {
             let mut response = explain(
                 StatusCode::PROXY_AUTHENTICATION_REQUIRED,
@@ -315,6 +330,7 @@ impl Gate {
             );
             return Err(response);
         }
+        known.store(true, Ordering::Relaxed);
         if req.method() != Method::CONNECT {
             return Err(explain(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -328,6 +344,8 @@ impl Gate {
             ));
         };
         let host = host.to_ascii_lowercase();
+        // The semaphore is never closed.
+        let slot = Arc::clone(&self.slots).acquire_owned().await.ok();
         let tunnel = if port == 443 && self.hosts.contains(&host) {
             let connect = json!({"op":"connect","run":self.run,"host":host});
             match request(&self.endpoint, connect).await {
@@ -345,7 +363,7 @@ impl Gate {
                 _ => None,
             }
         };
-        tunnel.ok_or_else(|| {
+        tunnel.map(|tunnel| (tunnel, slot)).ok_or_else(|| {
             explain(
                 StatusCode::BAD_GATEWAY,
                 "The connection to this host failed or was refused.",
@@ -426,12 +444,13 @@ impl Interrupts {
         })
     }
 
-    /// Wait for a cancellation signal.
-    async fn recv(&mut self) -> Signal {
+    /// Wait for a signal to forward. A terminal sends its own INT and QUIT to the child
+    /// too, which may handle them and go on, so the runner only survives those.
+    async fn recv(&mut self, isolated: bool) -> Signal {
         tokio::select! {
             _ = self.hup.recv() => Signal::HUP,
-            _ = self.int.recv() => Signal::INT,
-            _ = self.quit.recv() => Signal::QUIT,
+            _ = self.int.recv(), if isolated => Signal::INT,
+            _ = self.quit.recv(), if isolated => Signal::QUIT,
             _ = self.term.recv() => Signal::TERM,
         }
     }
@@ -681,6 +700,39 @@ mod tests {
             () = requests => {}
         }
         assert!(fixture.seen().is_empty());
+    }
+
+    /// Idle connections without the token do not keep the child out.
+    #[tokio::test]
+    async fn idle_strangers_do_not_block_the_run() {
+        let fixture = Fixture::start(echo).await;
+        fixture.put("KEY", PLAIN, &[API], false);
+        let (_dir, endpoint) = fixture.listen();
+        let runner = Runner::open(endpoint, &["KEY".to_owned()]).await.unwrap();
+        let address = runner.listener.local_addr().unwrap();
+        let target = format!("{API}:443");
+        let attempt = async {
+            // A tunnel of the child is not a stranger and survives them.
+            let mut early = tunnel(&runner, &target).await;
+            let mut idle = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                idle.push(TcpStream::connect(address).await.unwrap());
+            }
+            let served = timeout(HEAD_LIMIT / 2, tunnel(&runner, &target)).await;
+            assert!(served.is_ok(), "the child waits for strangers");
+            let mut byte = [0];
+            // The oldest stranger had to leave, the last one leaves after the limit.
+            assert_eq!(idle[0].read(&mut byte).await.unwrap_or(0), 0);
+            let last = idle.last_mut().unwrap();
+            let end = timeout(2 * HEAD_LIMIT, last.read(&mut byte)).await;
+            assert!(end.is_ok(), "the last stranger is still open");
+            let open = timeout(Duration::from_millis(50), early.read(&mut byte)).await;
+            assert!(open.is_err(), "the early tunnel is still open");
+        };
+        tokio::select! {
+            () = runner.serve() => panic!("listener stopped"),
+            () = attempt => {}
+        }
     }
 
     /// A listed host is reached through the service, any other host directly.

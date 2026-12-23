@@ -107,9 +107,9 @@ do not rewrite the vault. The service keeps two logs of 1000 records each:
 Use log entries add `count`, a fixed `reason` code when `ok` is false, and
 `domain` when a valid host was involved. The operation `use` is a value sent, or
 refused, by the marker proxy. The operation `run` is a refused attempt to open a
-run. Opening a run successfully uses no key and is not recorded. An entry joins an
-otherwise identical one from the last five minutes, which moves to the front with
-the latest time and the total `count`. The reply
+run, with a null `name` if no such key exists. Opening a run successfully uses no
+key and is not recorded. An entry joins an otherwise identical one from the last five
+minutes, which moves to the front with the latest time and the total `count`. The reply
 merges both logs by time. The order of entries from different logs within the
 same second is not significant. Entries written before these logs were split
 stay in the administrative log without the added fields, and historical
@@ -133,10 +133,13 @@ command -- CONNECT --> runner -- Unix socket --> service -- verified TLS --> all
 
 The runner listens on an ephemeral port of `127.0.0.1` and accepts only CONNECT
 with the random token of its run. Every caller without the token gets the same 407
-reply. If the host is on the list of a key of the run and the port is 443, the
-runner relays the connection to the service with `connect`. It connects to all
-other hosts directly, with the network rights of its own account. A marker sent
-there is worthless.
+reply. A connection has 5 seconds to send its request, and at most 64 connections
+without the token stay open, of which a new one replaces the oldest. If the host is
+on the list of a key of the run and the port is 443, the runner relays the
+connection to the service with `connect`. It connects to all other hosts directly,
+with the network rights of its own account. A marker sent there is worthless, and
+the service neither sees nor records the request. `connect` answers `forbidden` for
+a host outside the lists that applied when the run opened.
 
 The service alone holds values, terminates TLS and connects to allowed hosts. It
 creates a certificate authority in memory at start. The key never leaves the
@@ -156,6 +159,10 @@ each WebSocket message with a marker. A run therefore loses access at once when
 the owner removes a grant or host, or locks the vault. It needs a restart to reach
 a newly allowed host.
 
+The service connects to the host before it decides about a request. If that
+connection is lost afterwards, the request is answered with a 502 and never sent on
+another one, because the vault may have been locked or changed in the meantime.
+
 ### Requests
 
 - Both sides speak only HTTP/1.1. The upstream certificate must verify against the
@@ -168,13 +175,13 @@ a newly allowed host.
 - With the body permission, a body of at most 8 MiB is buffered and replaced. JSON
   bodies get JSON-escaped values, form bodies percent-encoded ones, others the raw
   value. This limit applies to every request to a host for which any key of the run
-  has the body permission.
+  has the body permission. A body that pauses for 30 seconds is refused with 408.
 - Without the body permission, a body is streamed. A marker in it ends the upstream
   request before it is complete.
 - Connection headers, `Range`, `If-Range`, trailers and offers of compression are
   removed. The message framing is always written anew.
 
-A refusal is HTTP 403, 400, 405 or 413 with
+A refusal is HTTP 403, 400, 405, 408 or 413 with
 `{"error":"agent_secrets_refused","reason":string}`. The reason names the key and
 the cause. HTTP 502 and 503 with `agent_secrets_unavailable` mean that the host, its
 response, the vault or the capacity was the problem.
@@ -183,11 +190,23 @@ response, the vault or the capacity was the problem.
 
 Values of all keys of the run are replaced by their markers in header values and
 bodies. This covers the raw, percent-encoded and JSON-escaped forms and the Basic
-credentials of the request, also across chunks. Values sent with a request stay
-masked in its response after a rotation or revocation. Only text that could be the
-start of a match is held back, so event streams arrive without delay. A response
-with a content encoding is replaced by a 502, because it cannot be checked.
-`Content-Length` and the reason phrase are dropped.
+credentials of the request, also across chunks. JSON escapes are recognized up to
+three levels deep, as in JSON quoted inside a JSON string, in any mix with
+percent-encoding. Overlapping matches become one marker. Values sent with a request
+stay masked in its response after a rotation or revocation.
+
+What arrives when must not tell the client whether a text resembles a value. The
+service therefore forwards a body up to its last newline at once, which no value can
+contain, and holds a fixed number of bytes after it until more text or the end
+arrives. This is the length of the longest match, rounded up to a power of two:
+about 50 bytes for each character of the longest value or Basic credential of the
+run, so 2 KiB for 40 characters. Event streams and other lines arrive without delay.
+A stream without newlines lags by that amount. If the host fails, the held bytes are
+dropped.
+
+A response with a content encoding is replaced by a 502, because it cannot be
+checked. The reason phrase is dropped, and so is `Content-Length`, except in
+responses to HEAD and with status 304, which have no body.
 
 A host can still return a value in a form the service does not recognize, such as
 Base64, a hash or single parts of it. An allowed host is trusted with the value.
@@ -198,16 +217,28 @@ Handshakes follow the request rules. Extensions are removed, so messages are nev
 compressed. Messages are reassembled up to 16 MiB before they are checked. A marker
 in a client message needs the body permission. Values are JSON-escaped if the
 message is JSON. The service closes both sides with 1008 after a refusal or a vault
-lock, with 1009 for a message that is too large and with 1013 when it is busy.
+lock or if a message stops arriving for 30 seconds, with 1009 for a message that is
+too large, also after masking, and with 1013 when it is busy.
 Other close codes, ping and pong pass through.
 
 ### Limits
 
 The service allows 128 runs and 256 relayed connections, and half of each for one
 UID. They do not occupy the slots of ordinary operations. Request heads are limited
-to 64 KiB. All buffered bodies and messages together are limited to 128 MiB. A
-response may stay silent for 20 minutes. Each request that uses a key costs one
-durable vault write.
+to 64 KiB. A response may stay silent for 20 minutes. A run carries 256 tunnels at
+one time.
+
+The received bytes of all buffered bodies and messages together are limited to 128
+MiB, and to 64 MiB for one UID. Working copies and the results of a replacement come
+on top. A result never exceeds 8 MiB for a body and 16 MiB for a message.
+
+Each request that uses a key costs one durable vault write. Requests of one UID wait
+for each other before they queue for the vault, so that the owner and other accounts
+wait for at most one of them.
+
+The reply to `list` is limited to 1 MiB. The new fields make each entry longer, so a
+vault with more than about 1,580 keys whose descriptions all use the full 512 bytes
+no longer fits after an upgrade from 0.1.4.
 
 Unsupported are HTTP/2, gRPC, plain HTTP and `ws://`, other protocols, wildcard
 hosts, ports other than 443 and APIs that sign requests with the key.

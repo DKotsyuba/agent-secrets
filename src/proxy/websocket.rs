@@ -2,8 +2,8 @@
 //! that a fragment cannot hide a marker or a value, and checked one by one.
 
 use super::{
-    Proxy, Relay, locked,
-    text::{Encoding, Secrets, find, replace},
+    PAUSE, Relay, Reserved, locked,
+    text::{Encoding, Masker, Progress, STEP, Secrets, find, replace},
 };
 use hyper::{
     StatusCode,
@@ -18,7 +18,8 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split},
-    sync::{OwnedSemaphorePermit, watch},
+    sync::watch,
+    task::yield_now,
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::{
@@ -68,24 +69,24 @@ struct Message {
     opcode: OpCode,
     payload: Zeroizing<Vec<u8>>,
     /// Share of the buffer budget, returned when the message has been handled.
-    _reserved: Option<OwnedSemaphorePermit>,
+    _reserved: Option<Reserved>,
 }
 
 /// Reassembles messages from one side.
 struct Reader<'a> {
-    proxy: &'a Proxy,
+    relay: &'a Relay,
     io: ReadHalf<Io>,
     frames: FrameSocket<VecDeque<u8>>,
     /// Frames of a client are masked, frames of a server are not.
     masked: bool,
     partial: Option<(OpCode, Zeroizing<Vec<u8>>)>,
-    reserved: Option<OwnedSemaphorePermit>,
+    reserved: Option<Reserved>,
 }
 
 impl<'a> Reader<'a> {
-    fn new(proxy: &'a Proxy, io: ReadHalf<Io>, masked: bool) -> Self {
+    fn new(relay: &'a Relay, io: ReadHalf<Io>, masked: bool) -> Self {
         Self {
-            proxy,
+            relay,
             io,
             frames: FrameSocket::new(VecDeque::new()),
             masked,
@@ -100,11 +101,18 @@ impl<'a> Reader<'a> {
             let frame = match self.frames.read(Some(MAX_MESSAGE)) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
-                    let n = self.io.read(&mut *buffer).await.map_err(|_| End(None))?;
+                    let read = self.io.read(&mut *buffer);
+                    let read = if self.reserved.is_some() {
+                        let stalled = |_| End::new(1008, "a message stopped arriving");
+                        timeout(PAUSE, read).await.map_err(stalled)?
+                    } else {
+                        read.await
+                    };
+                    let n = read.map_err(|_| End(None))?;
                     if n == 0 {
                         return Err(End(None));
                     }
-                    if !self.proxy.reserve(&mut self.reserved, n) {
+                    if !self.relay.reserve(&mut self.reserved, n) {
                         return Err(End::new(1013, "too many large messages, try again later"));
                     }
                     self.frames.get_mut().extend(&buffer[..n]);
@@ -221,6 +229,30 @@ impl Writer {
     }
 }
 
+/// Mask one complete text in small steps, so that other tasks can run in between.
+async fn append_masked(secrets: &Arc<Secrets>, text: &[u8], out: &mut Vec<u8>) -> Result<(), End> {
+    let mut masker = Masker::new(Arc::clone(secrets));
+    for part in text.chunks(STEP) {
+        masker.feed(part);
+        settle(&mut masker, out).await?;
+    }
+    masker.end();
+    settle(&mut masker, out).await
+}
+
+async fn settle(masker: &mut Masker, out: &mut Vec<u8>) -> Result<(), End> {
+    loop {
+        match masker.step(out, MAX_MESSAGE) {
+            Progress::More => yield_now().await,
+            Progress::Done => {
+                yield_now().await;
+                return Ok(());
+            }
+            Progress::Full => return Err(End::too_large()),
+        }
+    }
+}
+
 /// Fit a control payload without cutting a UTF-8 character.
 fn shorten(payload: &mut Vec<u8>) {
     if payload.len() > MAX_CONTROL {
@@ -255,8 +287,8 @@ impl Session {
         };
         let (client_read, client_write) = split(TokioIo::new(client));
         let (upstream_read, upstream_write) = split(TokioIo::new(upstream));
-        let mut client_read = Reader::new(&relay.proxy, client_read, true);
-        let mut upstream_read = Reader::new(&relay.proxy, upstream_read, false);
+        let mut client_read = Reader::new(relay, client_read, true);
+        let mut upstream_read = Reader::new(relay, upstream_read, false);
         let mut client_write = Writer {
             io: client_write,
             masked: false,
@@ -375,12 +407,11 @@ impl Session {
             let secrets = Arc::clone(&locked(&self.secrets));
             let closing = opcode == OpCode::Control(Control::Close);
             let (code, text) = payload.split_at(if closing { payload.len().min(2) } else { 0 });
-            let mut masked = code.to_vec();
-            masked.extend(secrets.mask(text));
+            let mut masked = Vec::with_capacity(payload.len());
+            masked.extend_from_slice(code);
+            append_masked(&secrets, text, &mut masked).await?;
             if matches!(opcode, OpCode::Control(_)) {
                 shorten(&mut masked);
-            } else if masked.len() > MAX_MESSAGE {
-                return Err(End::too_large());
             }
             to.send(opcode, &masked).await?;
             if closing {

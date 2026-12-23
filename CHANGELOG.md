@@ -15,6 +15,7 @@
 
 - `run` gives the command a marker instead of the value, together with proxy and
   certificate settings. The command inherits stdout and stderr directly.
+- On a terminal, `run` leaves Ctrl-C and Ctrl-\ to the command and returns its status.
 - The packaged service may use IPv4 and IPv6 to connect to allowed hosts.
 - In passkey mode the owner UID administers keys only with a session through
   the `hub` wrapper. Without one it lists and uses only keys granted to it, and

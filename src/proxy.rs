@@ -10,7 +10,7 @@ mod websocket;
 
 use crate::{
     daemon::{Code, SharedVault, reply, with_vault},
-    vault::{Refusal, RunKey},
+    vault::{Refusal, RunKey, Vault},
 };
 use base64::{
     Engine,
@@ -34,7 +34,7 @@ use rcgen::{
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     io,
     pin::Pin,
@@ -42,7 +42,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use text::{Encoding, Masker, Secrets, find, replace, unfinished};
+use text::{Encoding, Masker, Progress, Secrets, find, mask, replace, unfinished};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpStream, UnixStream},
@@ -67,8 +67,10 @@ const MAX_RUNS: (usize, usize) = (128, 64);
 const MAX_RELAYS: (usize, usize) = (256, 128);
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
-/// Buffered bodies and messages of all connections together.
-const MAX_BUFFERED: usize = 128 * 1024 * 1024;
+/// Received bytes of buffered bodies and messages, in total and for one UID.
+const MAX_BUFFERED: (usize, usize) = (128 * 1024 * 1024, 64 * 1024 * 1024);
+/// Longest pause within an upload or message that is being buffered.
+const PAUSE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 const SETUP: Duration = Duration::from_secs(30);
 /// Longest silence of an upstream response body.
 const QUIET: Duration = Duration::from_secs(20 * 60);
@@ -102,6 +104,21 @@ fn random() -> Result<[u8; 32], Code> {
         .fill(&mut bytes)
         .map_err(|_| "unavailable")?;
     Ok(bytes)
+}
+
+/// Run a vault job once the previous one of the same account has left the vault. The
+/// owner and other accounts therefore wait for at most one job of each account.
+async fn in_turn<T: Send + 'static>(
+    vault: &SharedVault,
+    account: &Account,
+    job: impl FnOnce(&mut Vault) -> Result<T, Code> + Send + 'static,
+) -> Result<T, Code> {
+    let turn = Arc::clone(&account.turn).acquire_owned().await;
+    let turn = turn.map_err(|_| "unavailable")?;
+    // The job keeps its turn even if the request is dropped meanwhile.
+    let (result, _turn) =
+        with_vault(Arc::clone(vault), move |vault| Ok((job(vault), turn))).await?;
+    result
 }
 
 /// Counts long-lived connections per UID against a total and a per-UID bound.
@@ -145,12 +162,30 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// What all runs of one UID share, so that no account can crowd out the others.
+struct Account {
+    /// The single place of this UID in the queue for the vault.
+    turn: Arc<Semaphore>,
+    /// One permit for each byte that may still be buffered.
+    buffers: Arc<Semaphore>,
+}
+
+/// Buffered bytes that count for an account and for the service until dropped.
+struct Reserved {
+    own: OwnedSemaphorePermit,
+    all: OwnedSemaphorePermit,
+}
+
 /// One open run. Names and markers share their index.
 struct Run {
     uid: u32,
+    account: Arc<Account>,
     owner: bool,
     names: Vec<String>,
     markers: Vec<String>,
+    /// Hosts that any key allowed when the run opened. Others cannot be named, so
+    /// that invented hosts leave no trace in the audit.
+    hosts: HashSet<String>,
     closed: watch::Sender<bool>,
 }
 
@@ -178,7 +213,7 @@ pub(crate) struct Proxy {
     runs: Mutex<HashMap<String, Arc<Run>>>,
     run_slots: Slots,
     relay_slots: Slots,
-    /// One permit for each byte that may still be buffered.
+    accounts: Mutex<HashMap<u32, Arc<Account>>>,
     buffers: Arc<Semaphore>,
     /// Tests replace the address of every host, never the certificate check.
     #[cfg(test)]
@@ -234,7 +269,8 @@ impl Proxy {
             runs: Mutex::default(),
             run_slots: Slots::new(MAX_RUNS),
             relay_slots: Slots::new(MAX_RELAYS),
-            buffers: Arc::new(Semaphore::new(MAX_BUFFERED)),
+            accounts: Mutex::default(),
+            buffers: Arc::new(Semaphore::new(MAX_BUFFERED.0)),
             #[cfg(test)]
             address: None,
         })
@@ -263,6 +299,17 @@ impl Proxy {
         }
     }
 
+    fn account(&self, uid: u32) -> Arc<Account> {
+        let mut accounts = locked(&self.accounts);
+        let account = accounts.entry(uid).or_insert_with(|| {
+            Arc::new(Account {
+                turn: Arc::new(Semaphore::new(1)),
+                buffers: Arc::new(Semaphore::new(MAX_BUFFERED.1)),
+            })
+        });
+        Arc::clone(account)
+    }
+
     /// Check the keys and register the run with fresh markers.
     async fn admit(
         &self,
@@ -270,7 +317,8 @@ impl Proxy {
         owner: bool,
         names: Vec<String>,
     ) -> Result<(Lease<'_>, Value), Code> {
-        let (names, domains) = with_vault(Arc::clone(&self.vault), move |vault| {
+        let account = self.account(uid);
+        let (names, domains) = in_turn(&self.vault, &account, move |vault| {
             let domains = vault.admit(uid, owner, &names)?;
             Ok((names, domains))
         })
@@ -279,6 +327,7 @@ impl Proxy {
         for _ in &names {
             markers.push(text::marker(&random()?));
         }
+        let hosts = domains.iter().flatten().cloned().collect();
         let id: String = random()?.iter().map(|b| format!("{b:02x}")).collect();
         let keys: Vec<_> = names
             .iter()
@@ -289,9 +338,11 @@ impl Proxy {
         let data = json!({"run":id,"ca":self.authority.pem(),"keys":keys});
         let run = Arc::new(Run {
             uid,
+            account,
             owner,
             names,
             markers,
+            hosts,
             closed: watch::Sender::new(false),
         });
         locked(&self.runs).insert(id.clone(), Arc::clone(&run));
@@ -307,11 +358,11 @@ impl Proxy {
     pub(crate) async fn relay(self: Arc<Self>, mut stream: UnixStream, uid: u32, req: &Value) {
         let run = req["run"].as_str().unwrap_or_default();
         let run = locked(&self.runs).get(run).cloned();
-        let Some(run) = run.filter(|run| run.uid == uid) else {
+        let host = req["host"].as_str().unwrap_or_default().to_owned();
+        let Some(run) = run.filter(|run| run.uid == uid && run.hosts.contains(&host)) else {
             let _ = reply(&mut stream, Err("forbidden")).await;
             return;
         };
-        let host = req["host"].as_str().unwrap_or_default().to_owned();
         let proxy = Arc::clone(&self);
         let Some(_slot) = proxy.relay_slots.take(uid) else {
             let _ = reply(&mut stream, Err("unavailable")).await;
@@ -353,18 +404,22 @@ impl Proxy {
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
-    /// Account for buffered bytes until `held` is dropped. False means that the
-    /// service is busy.
-    fn reserve(&self, held: &mut Option<OwnedSemaphorePermit>, size: usize) -> bool {
-        let Ok(size) = u32::try_from(size) else {
-            return false;
+    /// Account for received bytes until `held` is dropped. False means that the
+    /// account or the service is busy.
+    fn reserve(&self, account: &Account, held: &mut Option<Reserved>, size: usize) -> bool {
+        let take = |permits: &Arc<Semaphore>| {
+            let size = u32::try_from(size).ok()?;
+            Arc::clone(permits).try_acquire_many_owned(size).ok()
         };
-        let Ok(more) = Arc::clone(&self.buffers).try_acquire_many_owned(size) else {
+        let (Some(own), Some(all)) = (take(&account.buffers), take(&self.buffers)) else {
             return false;
         };
         match held {
-            Some(held) => held.merge(more),
-            None => *held = Some(more),
+            Some(held) => {
+                held.own.merge(own);
+                held.all.merge(all);
+            }
+            None => *held = Some(Reserved { own, all }),
         }
         true
     }
@@ -514,7 +569,9 @@ impl Relay {
         match self.forward(parts, &mut upload, upgrade).await {
             Ok(response) => response,
             Err(failure) => {
-                if let Some(mut body) = upload.body.filter(|_| upload.started) {
+                // A client that stopped sending gets its answer at once.
+                let sending = upload.started && failure.status != StatusCode::REQUEST_TIMEOUT;
+                if let Some(mut body) = upload.body.filter(|_| sending) {
                     let rest = async { while let Some(Ok(_)) = body.frame().await {} };
                     let _ = timeout(DRAIN, rest).await;
                 }
@@ -598,7 +655,7 @@ impl Relay {
                 ),
             ));
         }
-        // Connect before the decision, so that it is as recent as possible.
+        // Connect before the decision. Nothing may delay the request after it.
         let sender = if listed {
             Some(self.sender().await?)
         } else {
@@ -612,9 +669,11 @@ impl Relay {
             self.release(used, move |values| draft.build(values))
                 .await?
         };
-        let sender = match sender {
-            Some(sender) => sender,
-            None => self.sender().await?,
+        let Some(mut sender) = sender else {
+            return Err(Failure::unavailable(
+                StatusCode::BAD_GATEWAY,
+                "The permissions of a key changed during the request. Try again.",
+            ));
         };
 
         // Mask the values sent, their Basic credentials and every other key of the run.
@@ -658,7 +717,7 @@ impl Relay {
         *request.uri_mut() = Uri::from(built.target);
         *request.headers_mut() = headers;
 
-        let response = self.send(sender, request);
+        let response = self.send(&mut sender, request);
         let response = if let Some(mut refused) = refused {
             let (response, refusal) = tokio::select! {
                 biased;
@@ -683,6 +742,7 @@ impl Relay {
         } else {
             response.await?
         };
+        *self.sender.lock().await = Some(sender);
         self.answer(&parts.method, response, secrets, accept, upgrade, locks)
             .await
     }
@@ -713,7 +773,7 @@ impl Relay {
 
     async fn inspect(&self) -> Result<Vec<RunKey>, Failure> {
         let run = Arc::clone(&self.run);
-        with_vault(Arc::clone(&self.proxy.vault), move |vault| {
+        in_turn(&self.proxy.vault, &self.run.account, move |vault| {
             vault.inspect(run.uid, run.owner, &run.names)
         })
         .await
@@ -732,7 +792,7 @@ impl Relay {
     ) -> Result<T, Failure> {
         let run = Arc::clone(&self.run);
         let host = self.host.clone();
-        with_vault(Arc::clone(&self.proxy.vault), move |vault| {
+        in_turn(&self.proxy.vault, &self.run.account, move |vault| {
             let keys: Vec<_> = used
                 .iter()
                 .map(|(&key, &in_body)| (run.names[key].as_str(), in_body))
@@ -754,10 +814,19 @@ impl Relay {
     async fn collect(
         &self,
         body: &mut Incoming,
-        reserved: &mut Option<OwnedSemaphorePermit>,
+        reserved: &mut Option<Reserved>,
     ) -> Result<Vec<u8>, Failure> {
         let mut content = Vec::new();
-        while let Some(frame) = body.frame().await {
+        loop {
+            let Ok(frame) = timeout(PAUSE, body.frame()).await else {
+                return Err(Failure::refused(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "The request body stopped arriving.",
+                ));
+            };
+            let Some(frame) = frame else {
+                return Ok(content);
+            };
             let frame = frame.map_err(|_| {
                 Failure::refused(StatusCode::BAD_REQUEST, "The request body is incomplete.")
             })?;
@@ -770,7 +839,7 @@ impl Relay {
                     "Request bodies to this host are limited to 8 MiB, because a key of this run is allowed in them.",
                 ));
             }
-            if !self.proxy.reserve(reserved, data.len()) {
+            if !self.reserve(reserved, data.len()) {
                 return Err(Failure::unavailable(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Too many large requests are in progress. Try again later.",
@@ -778,7 +847,10 @@ impl Relay {
             }
             content.extend_from_slice(&data);
         }
-        Ok(content)
+    }
+
+    fn reserve(&self, held: &mut Option<Reserved>, size: usize) -> bool {
+        self.proxy.reserve(&self.run.account, held, size)
     }
 
     /// Watch a streamed body. The refusal is recorded even if the response has
@@ -798,7 +870,9 @@ impl Relay {
                 reason: "body_not_allowed",
             };
             let failure = Failure::from_refusal(&refusal, &host);
-            let _ = with_vault(vault, move |vault| vault.refuse(run.uid, &host, &refusal)).await;
+            let account = Arc::clone(&run.account);
+            let refuse = move |vault: &mut Vault| vault.refuse(run.uid, &host, &refusal);
+            let _ = in_turn(&vault, &account, refuse).await;
             let _ = send.send((failure, rest));
         });
         let scan = Scan {
@@ -811,16 +885,16 @@ impl Relay {
     }
 
     /// Reuse the idle upstream connection or open a new one.
-    async fn sender(&self) -> Result<(Sender, bool), Failure> {
+    async fn sender(&self) -> Result<Sender, Failure> {
         let idle = self.sender.lock().await.take();
         if let Some(mut sender) = idle
             && timeout(Duration::from_secs(1), sender.ready())
                 .await
                 .is_ok_and(|ready| ready.is_ok())
         {
-            return Ok((sender, true));
+            return Ok(sender);
         }
-        Ok((self.connect().await?, false))
+        self.connect().await
     }
 
     async fn connect(&self) -> Result<Sender, Failure> {
@@ -853,34 +927,27 @@ impl Relay {
         Ok(sender)
     }
 
-    /// Send the request, once more on a new connection if a reused one had closed
-    /// before any of it was written.
+    /// Send the request now or not at all. A new connection could take a while, and the
+    /// vault may lock or the key change in that time.
     async fn send(
         &self,
-        (mut sender, reused): (Sender, bool),
+        sender: &mut Sender,
         request: Request<Payload>,
     ) -> Result<Response<Incoming>, Failure> {
-        let lost = || {
-            Failure::unavailable(
-                StatusCode::BAD_GATEWAY,
-                format!("{} did not complete the request.", self.host),
-            )
+        let unsent = match timeout(ANSWER, sender.try_send_request(request)).await {
+            Ok(Ok(response)) => return Ok(response),
+            Ok(Err(mut error)) => error.take_message().is_some(),
+            Err(_) => false,
         };
-        let exchange = async {
-            match sender.try_send_request(request).await {
-                Ok(response) => Ok(response),
-                Err(mut error) => match error.take_message() {
-                    Some(request) if reused => {
-                        sender = self.connect().await?;
-                        sender.send_request(request).await.map_err(|_| lost())
-                    }
-                    _ => Err(lost()),
-                },
-            }
+        let reason = if unsent {
+            "closed the connection before the request was sent. Try again."
+        } else {
+            "did not complete the request."
         };
-        let response = timeout(ANSWER, exchange).await.map_err(|_| lost())??;
-        *self.sender.lock().await = Some(sender);
-        Ok(response)
+        Err(Failure::unavailable(
+            StatusCode::BAD_GATEWAY,
+            format!("{} {reason}", self.host),
+        ))
     }
 
     /// Turn the upstream response into a masked one.
@@ -932,7 +999,7 @@ impl Relay {
             headers.remove(header::CONTENT_LENGTH);
         }
         for value in headers.values_mut() {
-            let masked = secrets.mask(value.as_bytes());
+            let masked = mask(&secrets, value.as_bytes());
             if masked != value.as_bytes() {
                 *value = HeaderValue::from_bytes(&masked).map_err(|_| broken())?;
             }
@@ -948,6 +1015,8 @@ impl Relay {
             Masked {
                 incoming,
                 masker: Some(Masker::new(secrets)),
+                ended: false,
+                paused: false,
                 quiet: Box::pin(sleep(QUIET)),
             }
             .boxed_unsync()
@@ -1038,7 +1107,7 @@ impl Draft {
         }
     }
 
-    fn build(self, values: Values) -> Result<Built, Refusal> {
+    fn build(mut self, values: Values) -> Result<Built, Refusal> {
         let mut credentials = Vec::new();
         let mut headers = self.headers.clone();
         for (name, value) in &mut headers {
@@ -1053,9 +1122,10 @@ impl Draft {
                 let mut line = Zeroizing::new(Vec::with_capacity(6 + sent.len()));
                 line.extend_from_slice(b"Basic ");
                 line.extend_from_slice(sent.as_bytes());
+                // The first entry of a text wins, so an exact echo keeps its padding.
                 let bare = Zeroizing::new(sent.trim_end_matches('=').to_owned());
-                credentials.push((bare, token.trim_end_matches('=').to_owned()));
                 credentials.push((sent, token.to_owned()));
+                credentials.push((bare, token.trim_end_matches('=').to_owned()));
                 line
             } else {
                 continue;
@@ -1085,12 +1155,12 @@ impl Draft {
             None => PathAndQuery::try_from(self.target.as_str()),
         }
         .map_err(|_| self.refusal(0, "too_large"))?;
-        let content = match &self.content {
+        let content = match self.content.take() {
             Some(content) => {
                 let encoding = body_encoding(&self.headers);
-                Some(match self.fill(content, &values, encoding, MAX_BODY)? {
+                Some(match self.fill(&content, &values, encoding, MAX_BODY)? {
                     Some(filled) => Bytes::from_owner(filled),
-                    None => Bytes::copy_from_slice(content),
+                    None => Bytes::from(content),
                 })
             }
             None => None,
@@ -1240,11 +1310,15 @@ impl Body for Scan {
     }
 }
 
-/// A response body without values. Text that cannot be part of one passes at once.
+/// A response body without values. If the host fails, the held rest is dropped.
 struct Masked {
     incoming: Incoming,
     /// Absent after the end of the body.
     masker: Option<Masker>,
+    /// No more input will follow.
+    ended: bool,
+    /// Work is left, but other tasks run first.
+    paused: bool,
     quiet: Pin<Box<Sleep>>,
 }
 
@@ -1257,33 +1331,48 @@ impl Body for Masked {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.get_mut();
+        if std::mem::take(&mut this.paused) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         loop {
             let Some(masker) = &mut this.masker else {
                 return Poll::Ready(None);
             };
+            let mut output = Vec::new();
+            this.paused = masker.step(&mut output, usize::MAX) == Progress::More;
+            if !output.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(output.into()))));
+            }
+            if std::mem::take(&mut this.paused) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if this.ended {
+                this.masker = None;
+                continue;
+            }
             let Poll::Ready(frame) = Pin::new(&mut this.incoming).poll_frame(cx) else {
                 std::task::ready!(this.quiet.as_mut().poll(cx));
                 this.masker = None;
                 return Poll::Ready(Some(Err("upstream is silent".into())));
             };
             this.quiet.as_mut().reset(Instant::now() + QUIET);
-            let output = match frame {
-                Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => masker.push(&data),
-                    Err(_) => continue,
-                },
+            match frame {
+                Some(Ok(frame)) => {
+                    // Trailers are dropped.
+                    if let Some(data) = frame.data_ref() {
+                        masker.feed(data);
+                    }
+                }
                 Some(Err(error)) => {
                     this.masker = None;
                     return Poll::Ready(Some(Err(error.into())));
                 }
                 None => {
-                    let rest = masker.finish();
-                    this.masker = None;
-                    rest
+                    masker.end();
+                    this.ended = true;
                 }
-            };
-            if !output.is_empty() {
-                return Poll::Ready(Some(Ok(Frame::data(output.into()))));
             }
         }
     }

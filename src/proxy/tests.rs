@@ -462,6 +462,20 @@ async fn value_reaches_the_host_and_returns_as_the_marker() {
     );
 }
 
+/// An exact Basic echo keeps the padding of the client even when the text sent to the
+/// host needs none.
+#[tokio::test]
+async fn basic_echo_preserves_padding() {
+    let fixture = Fixture::start(echo).await;
+    fixture.put("TOKEN", "sample", &[API], false);
+    let run = fixture.open(&["TOKEN"]).await;
+    let sent = format!("Basic {}", BASE64.encode(format!("id:{}", run.marker(0))));
+    assert!(sent.ends_with('='));
+    let req = request("GET", "/", &[("authorization", &sent)], b"");
+    let reply = fixture.fetch(&run, API, req).await;
+    assert_eq!(reply.header("authorization"), sent);
+}
+
 /// Every place of a marker gets the value in its own encoding, and an echo in that
 /// encoding or in any other comes back as the marker.
 #[tokio::test]
@@ -560,13 +574,14 @@ async fn refusals_reach_no_host() {
     let req = request("GET", "/", &[("x-key", run.marker(2))], b"");
     fixture.fetch(&run, API, req).await.refusal(403);
 
-    // A host outside every list is never contacted.
+    // A host that lost its last key is not contacted any more.
     let connections = fixture.connections();
+    fixture.domains("FILES_KEY", &[], true);
     let req = request("GET", "/", &[], b"");
-    fixture.fetch(&run, "example.org", req).await.refusal(403);
+    fixture.fetch(&run, FILES, req).await.refusal(403);
     let req = request("GET", "/", &[("x-key", run.marker(0))], b"");
-    let reason = fixture.fetch(&run, "example.org", req).await.refusal(403);
-    assert!(reason.contains("API_KEY") && reason.contains("example.org"));
+    let reason = fixture.fetch(&run, FILES, req).await.refusal(403);
+    assert!(reason.contains("API_KEY") && reason.contains(FILES));
     assert_eq!(fixture.connections(), connections);
 
     // A body needs its own permission, also when another key could use it.
@@ -587,7 +602,7 @@ async fn refusals_reach_no_host() {
     };
     assert!(refused("FILES_KEY", API, "domain_not_allowed"));
     assert!(refused("IDLE_KEY", API, "domain_not_allowed"));
-    assert!(refused("API_KEY", "example.org", "domain_not_allowed"));
+    assert!(refused("API_KEY", FILES, "domain_not_allowed"));
     assert!(refused("API_KEY", API, "body_not_allowed"));
     assert!(uses.iter().all(|(_, _, ok, _)| !ok));
 
@@ -597,6 +612,152 @@ async fn refusals_reach_no_host() {
     assert_eq!(reply.header("x-key"), other.marker(0));
     let seen = fixture.seen().pop().unwrap();
     assert_eq!(seen.header("x-key"), other.marker(0));
+}
+
+/// Nobody can fill the audit with invented names, which would push out real uses.
+#[tokio::test]
+async fn invented_names_leave_no_audit_rows() {
+    let fixture = Fixture::start(echo).await;
+    fixture.put("KEY", PLAIN, &[API], false);
+    let run = fixture.open(&["KEY"]).await;
+    let req = request("GET", "/", &[("x-key", run.marker(0))], b"");
+    assert_eq!(fixture.fetch(&run, API, req).await.status, 200);
+    let rows = || fixture.admin(json!({"op":"audit"})).unwrap();
+    let before = rows();
+    for i in 0..20 {
+        let host = format!("h{i}.example.net");
+        let req = json!({"op":"connect","run":run.data["run"],"host":host});
+        let (_, reply) = fixture.operation(req).await;
+        assert_eq!(reply, json!({"ok":false,"error":"forbidden"}));
+    }
+    assert_eq!(rows(), before);
+    // Refused runs share one row without the invented name.
+    for i in 0..20 {
+        let req = json!({"op":"run","names":[format!("INVENTED_{i}")]});
+        assert_eq!(fixture.operation(req).await.1["ok"], false);
+    }
+    assert!(!rows().to_string().contains("INVENTED"));
+}
+
+/// One account has at most one job in the queue for the vault, however many requests
+/// it sends, so that the owner does not wait behind them.
+#[tokio::test]
+async fn one_account_queues_one_vault_job() {
+    let fixture = Fixture::start(echo).await;
+    fixture.put("KEY", PLAIN, &[API], false);
+    let run = fixture.open(&["KEY"]).await;
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        clients.push(fixture.client(&run, API).await);
+    }
+    let held = hold(&fixture.proxy.vault).await;
+    let queued = || Arc::strong_count(&fixture.proxy.vault);
+    let before = queued();
+    let mut replies = JoinSet::new();
+    for mut client in clients {
+        let req = request("GET", "/", &[("x-key", run.marker(0))], b"");
+        replies.spawn(async move { send(&mut client, req).await.status });
+    }
+    timeout(Duration::from_secs(5), async {
+        while queued() == before {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(queued(), before + 1);
+    drop(held);
+    while let Some(status) = replies.join_next().await {
+        assert_eq!(status.unwrap(), 200);
+    }
+}
+
+/// Keep the vault busy until the result is dropped.
+async fn hold(vault: &SharedVault) -> std::sync::mpsc::Sender<()> {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (taken, ready) = oneshot::channel();
+    let vault = Arc::clone(vault);
+    std::thread::spawn(move || {
+        let _vault = locked(&vault);
+        let _ = taken.send(());
+        let _ = wait.recv();
+    });
+    ready.await.unwrap();
+    release
+}
+
+/// An upstream connection that closes after the decision ends the request. Nothing is
+/// sent later on another connection, because the permission may be gone by then.
+#[tokio::test]
+async fn decided_request_never_waits_for_a_new_connection() {
+    let (close, closing) = watch::channel(false);
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    let session = move |mut stream: tokio_rustls::server::TlsStream<TcpStream>| {
+        let (mut closing, log) = (closing.clone(), Arc::clone(&log));
+        async move {
+            let mut head = Vec::new();
+            loop {
+                tokio::select! {
+                    byte = stream.read_u8() => match byte {
+                        Ok(byte) => head.push(byte),
+                        Err(_) => return,
+                    },
+                    _ = closing.wait_for(|close| *close) => return,
+                }
+                if head.ends_with(b"\r\n\r\n") {
+                    head.clear();
+                    let (target, headers) = (String::new(), HeaderMap::new());
+                    locked(&log).push(Seen {
+                        target,
+                        headers,
+                        body: None,
+                    });
+                    let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                    stream.write_all(reply).await.unwrap();
+                }
+            }
+        }
+    };
+    let fixture = Fixture::serve(session, seen).await;
+    fixture.put("KEY", PLAIN, &[API], true);
+    let run = fixture.open(&["KEY"]).await;
+    let mut client = fixture.client(&run, API).await;
+    let get = || request("GET", "/", &[("x-key", run.marker(0))], b"");
+    assert_eq!(send(&mut client, get()).await.status, 200);
+
+    let (body, payload) = feed();
+    let mut req = request("POST", "/", &[("x-key", run.marker(0))], b"");
+    *req.body_mut() = payload;
+    let reply = tokio::spawn(async move { send(&mut client, req).await });
+    body.send(Bytes::from("part")).await.unwrap();
+    // The body is collected after the first look at the vault.
+    timeout(Duration::from_secs(5), async {
+        while fixture.proxy.buffers.available_permits() == MAX_BUFFERED.0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let held = hold(&fixture.proxy.vault).await;
+    let queued = Arc::strong_count(&fixture.proxy.vault);
+    drop(body);
+    timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&fixture.proxy.vault) == queued {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The decision is waiting. The connection it was going to use disappears.
+    close.send(true).unwrap();
+    sleep(Duration::from_millis(200)).await;
+    drop(held);
+    let reply = reply.await.unwrap();
+    assert_eq!(reply.status, 502, "{}", reply.body);
+    assert!(reply.body.contains("Try again"), "{}", reply.body);
+    assert_eq!((fixture.seen().len(), fixture.connections()), (1, 1));
 }
 
 /// Every request on one connection is checked against the current vault.
@@ -764,8 +925,19 @@ async fn unfit_values_and_large_bodies_are_refused() {
     let large = vec![b'x'; MAX_BODY + 1];
     let req = request("POST", "/", &[("expect", "100-continue")], &large);
     fixture.fetch(&run, API, req).await.refusal(413);
-    let mut rest = None;
-    assert!(fixture.proxy.reserve(&mut rest, MAX_BUFFERED - 1));
+    // The service is full although this account holds nothing.
+    let mut rest = Vec::new();
+    for (uid, size) in [(1, MAX_BUFFERED.1), (2, MAX_BUFFERED.1 - 1)] {
+        let mut held = None;
+        let account = fixture.proxy.account(uid);
+        assert!(
+            !fixture
+                .proxy
+                .reserve(&account, &mut held, MAX_BUFFERED.1 + 1)
+        );
+        assert!(fixture.proxy.reserve(&account, &mut held, size));
+        rest.push(held);
+    }
     let reply = fixture
         .fetch(&run, API, request("POST", "/", &[], b"xx"))
         .await;
@@ -779,6 +951,52 @@ async fn unfit_values_and_large_bodies_are_refused() {
     let reason = fixture.fetch(&run, API, req).await.refusal(413);
     assert!(reason.contains("LONG"), "{reason}");
     assert_eq!(fixture.seen().len(), 1);
+}
+
+/// Unfinished uploads of one account take at most its share of the buffers, and give
+/// it back when they stop arriving.
+#[tokio::test]
+async fn unfinished_uploads_leave_buffers_for_others() {
+    let fixture = Fixture::start(echo).await;
+    fixture.put("KEY", PLAIN, &[API], true);
+    let run = fixture.open(&["KEY"]).await;
+    let account = fixture.proxy.account(fixture.uid);
+    // Leave one byte, so that small uploads can show the limit.
+    let mut most = None;
+    let size = MAX_BUFFERED.1 - 1;
+    assert!(fixture.proxy.reserve(&account, &mut most, size));
+
+    let mut client = fixture.client(&run, API).await;
+    let (body, payload) = feed();
+    let mut req = request("POST", "/", &[], b"");
+    *req.body_mut() = payload;
+    let stalled = tokio::spawn(async move { send(&mut client, req).await });
+    body.send(Bytes::from("x")).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while account.buffers.available_permits() > 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let small = || request("POST", "/", &[], b"x");
+    assert_eq!(fixture.fetch(&run, API, small()).await.status, 503);
+    assert_eq!(fixture.proxy.buffers.available_permits(), MAX_BUFFERED.1);
+    let mut other = None;
+    let neighbour = fixture.proxy.account(fixture.uid + 7);
+    assert!(
+        fixture
+            .proxy
+            .reserve(&neighbour, &mut other, MAX_BUFFERED.1)
+    );
+
+    // The sender is still there, but the request ends and frees its byte.
+    let stalled = timeout(3 * PAUSE, stalled).await.unwrap().unwrap();
+    assert!(stalled.refusal(408).contains("stopped arriving"));
+    drop(body);
+    drop(other);
+    assert_eq!(account.buffers.available_permits(), 1);
+    assert_eq!(fixture.fetch(&run, API, small()).await.status, 200);
 }
 
 /// A body fed by the test, one frame for each message.
@@ -898,18 +1116,23 @@ async fn responses_stream_and_mask_split_values() {
     };
     events.send(Bytes::from("data: one\n\n")).await.unwrap();
     assert_eq!(read().await.unwrap(), "data: one\n\n");
-    // Not used by this request, but a key of the run.
+    // Not used by this request, but a key of the run. An unfinished line is held
+    // whether or not it resembles a value, so its arrival tells nothing.
     for split in 1..PLAIN.len() {
-        events
-            .send(Bytes::from(format!("data: {}", &PLAIN[..split])))
-            .await
-            .unwrap();
-        assert_eq!(read().await.unwrap(), "data: ");
-        events
-            .send(Bytes::from(format!("{}\n\n", &PLAIN[split..])))
-            .await
-            .unwrap();
-        assert_eq!(read().await.unwrap(), format!("{}\n\n", run.marker(0)));
+        for start in [&PLAIN[..split], &"?".repeat(split)] {
+            let start = Bytes::from(format!("data: {start}"));
+            events.send(start.clone()).await.unwrap();
+            let early = timeout(Duration::from_millis(10), read()).await;
+            assert!(early.is_err(), "{early:?}");
+            let rest = Bytes::from(format!("{}\n\n", &PLAIN[split..]));
+            events.send(rest).await.unwrap();
+            let expected = if start.ends_with(b"?") {
+                format!("data: {}{}\n\n", "?".repeat(split), &PLAIN[split..])
+            } else {
+                format!("data: {}\n\n", run.marker(0))
+            };
+            assert_eq!(read().await.unwrap(), expected);
+        }
     }
     events
         .send(Bytes::from(PLAIN[..5].to_owned()))
@@ -918,6 +1141,38 @@ async fn responses_stream_and_mask_split_values() {
     drop(events);
     assert_eq!(read().await.unwrap(), PLAIN[..5]);
     assert!(read().await.is_none());
+}
+
+/// A host that fails within a line gets the held text dropped, whatever it is.
+#[tokio::test]
+async fn failing_host_reveals_nothing_about_held_text() {
+    for tail in [&PLAIN[..9], "?????????", PLAIN] {
+        let session = move |mut stream: tokio_rustls::server::TlsStream<TcpStream>| async move {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\nline\n{tail}");
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        };
+        let fixture = Fixture::serve(session, Arc::default()).await;
+        fixture.put("KEY", PLAIN, &[API], false);
+        let run = fixture.open(&["KEY"]).await;
+        let mut client = fixture.client(&run, API).await;
+        let req = request("GET", "/", &[], b"");
+        let mut body = client.send_request(req).await.unwrap().into_body();
+        let mut arrived = Vec::new();
+        let failed = loop {
+            match timeout(Duration::from_secs(5), body.frame()).await.unwrap() {
+                Some(Ok(frame)) => arrived.extend_from_slice(&frame.into_data().unwrap()),
+                Some(Err(_)) => break true,
+                None => break false,
+            }
+        };
+        assert!(failed);
+        assert_eq!(arrived, b"line\n", "{tail}");
+    }
 }
 
 /// A response that cannot be read is withheld, and a value used by a request stays
@@ -1308,9 +1563,18 @@ async fn websocket_ends_with_lock_run_and_limit() {
     drop(run);
     assert!(client.next().await.is_none());
 
+    // An unfinished message cannot keep its share of the buffers.
     let run = fixture.open(&["KEY"]).await;
     let (_, client) = fixture.handshake(&run, "/", &[]).await;
+    let (mut client, _server) = (client.unwrap(), peers.recv().await.unwrap());
+    client.send(TEXT, false, b"start").await;
+    let (code, reason) = timeout(3 * PAUSE, client.closed()).await.unwrap();
+    assert_eq!((code, &*reason), (1008, "a message stopped arriving"));
+
+    let (_, client) = fixture.handshake(&run, "/", &[]).await;
     let (mut client, mut server) = (client.unwrap(), peers.recv().await.unwrap());
+    // An idle session without one stays open.
+    sleep(PAUSE + Duration::from_millis(300)).await;
     fixture.lock();
     assert_eq!(client.closed().await.0, 1008);
     assert_eq!(server.closed().await.0, 1008);

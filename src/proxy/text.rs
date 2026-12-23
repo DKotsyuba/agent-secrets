@@ -125,11 +125,19 @@ pub(super) fn replace(
     Some(out)
 }
 
-/// Texts that must not return to the client, each with its substitute.
+/// How many times JSON may have been quoted inside JSON around a value.
+const JSON_DEPTH: u8 = 3;
+/// Bytes that [`Masker::step`] looks at before the caller can let others run.
+pub(super) const STEP: usize = 8 * 1024;
+
+/// Texts that must not return to the client, each with its substitute. They contain
+/// no control characters, so no spelling of one contains a raw newline.
 pub(super) struct Secrets {
     items: Vec<(Zeroizing<String>, String)>,
     /// First bytes at which a match can start.
     starts: [bool; 256],
+    /// No match is longer than this. It is rounded up, because its effect is visible.
+    longest: usize,
 }
 
 impl Secrets {
@@ -138,6 +146,7 @@ impl Secrets {
         let mut secrets = Self {
             items: Vec::new(),
             starts: [false; 256],
+            longest: 0,
         };
         for (text, substitute) in items {
             secrets.add(text, substitute);
@@ -158,187 +167,282 @@ impl Secrets {
     }
 
     fn add(&mut self, text: Zeroizing<String>, substitute: String) {
-        let Some(first) = text.chars().next() else {
+        let Some(first) = text.bytes().next() else {
             return;
         };
         if self.contains(&text) {
             return;
         }
-        spellings(first, |spelling, _| {
-            self.starts[usize::from(spelling[0])] = true;
-        });
-        // Any byte can also be percent-encoded.
-        self.starts[usize::from(b'%')] = true;
+        // Any character can also be escaped or percent-encoded.
+        for start in [first, b'\\', b'%'] {
+            self.starts[usize::from(start)] = true;
+        }
+        if first == b' ' {
+            self.starts[usize::from(b'+')] = true;
+        }
+        let length: usize = text.chars().map(|c| longest_spelling(c, JSON_DEPTH)).sum();
+        self.longest = self.longest.max(length.next_power_of_two());
         self.items.push((text, substitute));
     }
 
-    /// The longest match at `at`, and whether more input could change it.
-    fn matches(&self, input: &[u8], at: usize) -> (Option<(usize, &str)>, bool) {
-        let mut best: Option<(usize, &str)> = None;
-        let mut open = false;
+    /// The end of the longest match at `at` and its substitute.
+    fn find(&self, input: &[u8], at: usize) -> Option<(usize, &str)> {
         if !self.starts[usize::from(input[at])] {
-            return (best, open);
+            return None;
         }
+        // Every escape starts with a backslash, whatever the text.
+        let slashes = backslash(input, at, JSON_DEPTH);
+        let mut best: Option<(usize, &str)> = None;
+        let mut ends = Vec::new();
+        let mut next = Vec::new();
         for (text, substitute) in &self.items {
-            let mut ends = vec![at];
-            for c in text.chars() {
-                let mut next = Vec::new();
-                spellings(c, |spelling, hex| {
-                    for &from in &ends {
-                        spelled(input, from, spelling, hex, &mut next, &mut open);
-                    }
-                });
-                next.sort_unstable();
-                next.dedup();
-                ends = next;
+            let mut chars = text.chars();
+            ends.clear();
+            if let Some(first) = chars.next() {
+                plain(input, at, first, &mut ends);
+                escaped(input, &slashes, first, JSON_DEPTH, &mut ends);
+            }
+            for c in chars {
                 if ends.is_empty() {
                     break;
                 }
+                next.clear();
+                for &from in &ends {
+                    follow(input, from, c, JSON_DEPTH, &mut next);
+                }
+                tidy(&mut next);
+                std::mem::swap(&mut ends, &mut next);
             }
-            if let Some(&end) = ends.last()
+            if let Some(&end) = ends.iter().max()
                 && best.is_none_or(|(longest, _)| end > longest)
             {
                 best = Some((end, substitute));
             }
         }
-        (best, open)
-    }
-
-    /// Mask a complete text, such as a header value.
-    pub(super) fn mask(self: &Arc<Self>, input: &[u8]) -> Vec<u8> {
-        let mut masker = Masker::new(Arc::clone(self));
-        let mut out = masker.push(input);
-        out.extend_from_slice(&masker.finish());
-        out
+        best
     }
 }
 
-/// Call `visit` with every byte string that can stand for one character, before
-/// percent-encoding: itself, its JSON escapes and the form encoding of a space.
-/// The flag marks an escape whose hexadecimal digits can have any case.
-fn spellings(c: char, mut visit: impl FnMut(&[u8], bool)) {
-    visit(c.encode_utf8(&mut [0; 4]).as_bytes(), false);
-    let short = match c {
-        '"' | '\\' | '/' => Some(c as u8),
-        '\u{8}' => Some(b'b'),
-        '\u{c}' => Some(b'f'),
-        '\n' => Some(b'n'),
-        '\r' => Some(b'r'),
-        '\t' => Some(b't'),
-        _ => None,
+/// Keep each position once, so that ambiguous spellings do not multiply.
+fn tidy(ends: &mut Vec<usize>) {
+    if ends.len() > 1 {
+        ends.sort_unstable();
+        ends.dedup();
+    }
+}
+
+/// The longest text that [`follow`] accepts for one character.
+fn longest_spelling(c: char, depth: u8) -> usize {
+    let plain = 3 * c.len_utf8();
+    if depth == 0 {
+        return plain;
+    }
+    let slash = longest_spelling('\\', depth - 1);
+    let unicode = c.len_utf16() * (slash + 3 * 5);
+    let short = if matches!(c, '"' | '\\' | '/') {
+        slash + longest_spelling(c, depth - 1)
+    } else {
+        0
     };
-    if let Some(short) = short {
-        visit(&[b'\\', short], false);
+    plain.max(unicode).max(short)
+}
+
+/// Collect the ends of every spelling of one character that starts at `from`: the
+/// character itself or a JSON escape whose own backslashes and quotes were escaped
+/// again, up to `depth` times. Each byte may also be percent-encoded.
+fn follow(input: &[u8], from: usize, c: char, depth: u8, ends: &mut Vec<usize>) {
+    plain(input, from, c, ends);
+    escaped(input, &backslash(input, from, depth), c, depth, ends);
+}
+
+/// The ends of the backslash that starts an escape at this depth.
+fn backslash(input: &[u8], from: usize, depth: u8) -> Vec<usize> {
+    let mut ends = Vec::new();
+    if depth > 0 && matches!(input.get(from), Some(b'\\' | b'%')) {
+        follow(input, from, '\\', depth - 1, &mut ends);
+        tidy(&mut ends);
     }
-    if c == ' ' {
-        visit(b"+", false);
-    }
-    let mut escape = [0; 12];
-    let mut len = 0;
-    for unit in c.encode_utf16(&mut [0; 2]) {
-        escape[len..len + 2].copy_from_slice(b"\\u");
-        for (i, shift) in [12, 8, 4, 0].into_iter().enumerate() {
-            escape[len + 2 + i] = b"0123456789abcdef"[usize::from(*unit >> shift & 0xf)];
+    ends
+}
+
+/// Continue after the backslash of an escape.
+fn escaped(input: &[u8], slashes: &[usize], c: char, depth: u8, ends: &mut Vec<usize>) {
+    for &from in slashes {
+        if matches!(c, '"' | '\\' | '/') {
+            follow(input, from, c, depth - 1, ends);
         }
-        len += 6;
-    }
-    visit(&escape[..len], true);
-}
-
-/// Follow one spelling from `from`, where each byte may be percent-encoded.
-/// Collect the ends of complete matches and note if the input ends too early.
-fn spelled(
-    input: &[u8],
-    from: usize,
-    spelling: &[u8],
-    hex: bool,
-    ends: &mut Vec<usize>,
-    open: &mut bool,
-) {
-    let Some((&byte, rest)) = spelling.split_first() else {
-        ends.push(from);
-        return;
-    };
-    let Some(&actual) = input.get(from) else {
-        *open = true;
-        return;
-    };
-    let same = |found: u8| found == byte || hex && found.eq_ignore_ascii_case(&byte);
-    if same(actual) {
-        spelled(input, from + 1, rest, hex, ends, open);
-    }
-    if actual == b'%' {
-        let digit = |at: usize| input.get(at).map(|&c| char::from(c).to_digit(16));
-        match (digit(from + 1), digit(from + 2)) {
-            (Some(Some(high)), Some(Some(low))) if same((high << 4 | low) as u8) => {
-                spelled(input, from + 3, rest, hex, ends, open);
-            }
-            (None, _) | (Some(Some(_)), None) => *open = true,
-            _ => {}
+        let mut units = [0; 2];
+        let (first, second) = match c.encode_utf16(&mut units) {
+            [first, second] => (*first, Some(*second)),
+            units => (units.first().copied().unwrap_or_default(), None),
+        };
+        let Some(end) = unicode(input, from, first) else {
+            continue;
+        };
+        match second {
+            None => ends.push(end),
+            Some(second) => ends.extend(
+                backslash(input, end, depth)
+                    .into_iter()
+                    .filter_map(|from| unicode(input, from, second)),
+            ),
         }
     }
 }
 
-/// Masks one stream. Only text that may be the start of a match is held back.
+/// Match `uXXXX` with digits in any case.
+fn unicode(input: &[u8], from: usize, unit: u16) -> Option<usize> {
+    let mut at = byte(input, from, |b| b == b'u')?;
+    for shift in [12, 8, 4, 0] {
+        let digit = b"0123456789abcdef"[usize::from(unit >> shift & 0xf)];
+        at = byte(input, at, |b| b.eq_ignore_ascii_case(&digit))?;
+    }
+    Some(at)
+}
+
+/// Match a character without JSON escapes. A form encodes a space as a plus sign.
+fn plain(input: &[u8], from: usize, c: char, ends: &mut Vec<usize>) {
+    if c == '%' && input.get(from) == Some(&b'%') {
+        // The byte after a raw percent sign can also complete its encoded form.
+        ends.push(from + 1);
+        ends.extend(
+            percent(input, from)
+                .filter(|b| *b == b'%')
+                .map(|_| from + 3),
+        );
+        return;
+    }
+    let mut at = from;
+    for &wanted in c.encode_utf8(&mut [0; 4]).as_bytes() {
+        let same = |b| b == wanted || wanted == b' ' && b == b'+';
+        match byte(input, at, same) {
+            Some(end) => at = end,
+            None => return,
+        }
+    }
+    ends.push(at);
+}
+
+/// Match one byte, raw or percent-encoded.
+fn byte(input: &[u8], from: usize, wanted: impl Fn(u8) -> bool) -> Option<usize> {
+    let actual = *input.get(from)?;
+    if wanted(actual) {
+        Some(from + 1)
+    } else if percent(input, from).is_some_and(wanted) {
+        Some(from + 3)
+    } else {
+        None
+    }
+}
+
+/// Decode `%XX`.
+fn percent(input: &[u8], from: usize) -> Option<u8> {
+    let &[b'%', high, low] = input.get(from..from + 3)? else {
+        return None;
+    };
+    let digit = |c: u8| char::from(c).to_digit(16);
+    u8::try_from(digit(high)? << 4 | digit(low)?).ok()
+}
+
+/// What remains after a call of [`Masker::step`].
+#[derive(Debug, PartialEq)]
+pub(super) enum Progress {
+    /// Call it again, after letting other tasks run.
+    More,
+    /// Everything that may be forwarded is in the output.
+    Done,
+    /// The output would exceed its limit.
+    Full,
+}
+
+/// Masks one stream. The amount it holds back depends only on the length of the input
+/// and its raw newlines. Otherwise the end of the forwarded text would tell the reader
+/// whether it resembles a value.
 pub(super) struct Masker {
     secrets: Arc<Secrets>,
-    held: Zeroizing<Vec<u8>>,
+    /// Input from `at` on is still needed.
+    buffer: Zeroizing<Vec<u8>>,
+    at: usize,
+    /// Input before this position can be settled, whatever follows.
+    ready: usize,
+    /// Input before this position belongs to a substitute that was already written.
+    covered: usize,
 }
 
 impl Masker {
     pub(super) fn new(secrets: Arc<Secrets>) -> Self {
         Self {
             secrets,
-            held: Zeroizing::default(),
+            buffer: Zeroizing::default(),
+            at: 0,
+            ready: 0,
+            covered: 0,
         }
     }
 
-    /// Return everything that later input cannot change.
-    pub(super) fn push(&mut self, input: &[u8]) -> Vec<u8> {
-        if self.held.is_empty() {
-            return self.advance(input, false);
+    /// Add input. Call [`Self::step`] until it is done before adding more.
+    pub(super) fn feed(&mut self, input: &[u8]) {
+        if self.buffer.len() + input.len() > self.buffer.capacity() {
+            // Move the rest to a new buffer, so that the old one is wiped.
+            let rest = &self.buffer[self.at..];
+            let mut buffer = Zeroizing::new(Vec::with_capacity(2 * (rest.len() + input.len())));
+            buffer.extend_from_slice(rest);
+            self.buffer = buffer;
+            self.ready = self.ready.saturating_sub(self.at);
+            self.covered = self.covered.saturating_sub(self.at);
+            self.at = 0;
         }
-        let mut joined = Zeroizing::new(Vec::with_capacity(self.held.len() + input.len()));
-        joined.extend_from_slice(&self.held);
-        joined.extend_from_slice(input);
-        self.advance(&joined, false)
+        let start = self.buffer.len();
+        self.buffer.extend_from_slice(input);
+        // A match cannot cross a newline, and cannot reach beyond the fixed distance.
+        let line = input.iter().rposition(|b| *b == b'\n');
+        let line = line.map_or(0, |at| start + at + 1);
+        let distant = self.buffer.len().saturating_sub(self.secrets.longest);
+        self.ready = self.ready.max(line).max(distant);
     }
 
-    /// Resolve the held text at the end of the stream.
-    pub(super) fn finish(&mut self) -> Vec<u8> {
-        let held = std::mem::take(&mut self.held);
-        self.advance(&held, true)
+    /// Settle all input at the end of the stream.
+    pub(super) fn end(&mut self) {
+        self.ready = self.buffer.len();
     }
 
-    fn advance(&mut self, input: &[u8], last: bool) -> Vec<u8> {
-        let mut out = Vec::with_capacity(input.len());
-        let mut at = 0;
-        'input: while at < input.len() {
-            let (found, open) = self.secrets.matches(input, at);
-            if open && !last {
-                break;
-            }
-            let Some((mut end, substitute)) = found else {
-                out.push(input[at]);
-                at += 1;
-                continue;
+    /// Append a bounded amount of settled text to an output of at most `limit` bytes.
+    /// Every input position is examined once.
+    pub(super) fn step(&mut self, out: &mut Vec<u8>, limit: usize) -> Progress {
+        let stop = self.ready.min(self.at + STEP);
+        while self.at < stop {
+            let found = self.secrets.find(&self.buffer, self.at);
+            let text = match &found {
+                // Overlapping matches share one substitute, so that no tail remains.
+                _ if self.at < self.covered => &[],
+                Some((_, substitute)) => substitute.as_bytes(),
+                None => &self.buffer[self.at..=self.at],
             };
-            // Cover matches that overlap this one, so that no tail of them remains.
-            let mut inner = at + 1;
-            while inner < end {
-                let (found, open) = self.secrets.matches(input, inner);
-                if open && !last {
-                    break 'input;
-                }
-                end = found.map_or(end, |(other, _)| end.max(other));
-                inner += 1;
+            if out.len() + text.len() > limit {
+                return Progress::Full;
             }
-            out.extend_from_slice(substitute.as_bytes());
-            at = end;
+            out.extend_from_slice(text);
+            if let Some((end, _)) = found {
+                self.covered = self.covered.max(end);
+            }
+            self.at += 1;
         }
-        self.held = Zeroizing::new(input[at..].to_vec());
-        out
+        if self.at < self.ready {
+            Progress::More
+        } else {
+            Progress::Done
+        }
     }
+}
+
+/// Mask a short complete text, such as a header value.
+pub(super) fn mask(secrets: &Arc<Secrets>, input: &[u8]) -> Vec<u8> {
+    let mut masker = Masker::new(Arc::clone(secrets));
+    let mut out = Vec::with_capacity(input.len());
+    masker.feed(input);
+    masker.end();
+    while masker.step(&mut out, usize::MAX) == Progress::More {}
+    out
 }
 
 #[cfg(test)]
@@ -352,20 +456,91 @@ mod tests {
         })))
     }
 
+    /// Add input and return everything that is forwarded.
+    fn push(masker: &mut Masker, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !input.is_empty() {
+            masker.feed(input);
+        }
+        while masker.step(&mut out, usize::MAX) == Progress::More {}
+        out
+    }
+
     /// Mask with every possible split into three chunks.
     fn at_every_split(secrets: &Arc<Secrets>, input: &[u8]) -> Vec<u8> {
-        let whole = secrets.mask(input);
+        let whole = mask(secrets, input);
         for a in 0..=input.len() {
             for b in a..=input.len() {
                 let mut masker = Masker::new(Arc::clone(secrets));
-                let mut out = masker.push(&input[..a]);
-                out.extend(masker.push(&input[a..b]));
-                out.extend(masker.push(&input[b..]));
-                out.extend(masker.finish());
+                let mut out = push(&mut masker, &input[..a]);
+                out.extend(push(&mut masker, &input[a..b]));
+                out.extend(push(&mut masker, &input[b..]));
+                masker.end();
+                out.extend(push(&mut masker, b""));
                 assert_eq!(out, whole, "split at {a} and {b}");
             }
         }
         whole
+    }
+
+    /// Quote as JSON inside JSON.
+    fn quoted(value: &str, depth: usize) -> String {
+        (0..depth).fold(value.to_owned(), |text, _| {
+            let json = serde_json::to_string(&text).unwrap();
+            json[1..json.len() - 1].to_owned()
+        })
+    }
+
+    /// Escapes at any level of quoted JSON are recognized within the promised length.
+    #[test]
+    fn nested_json_escapes_at_every_level() {
+        let value = "q\"b\\s/é😀";
+        let secrets = secrets(&[(value, "<M>")]);
+        // Each level either uses short escapes or writes selected characters as \uXXXX.
+        let level = |text: &str, special: bool, letters: bool| -> String {
+            text.chars()
+                .map(|c| match c {
+                    '"' | '\\' if special => format!("\\u{:04X}", u32::from(c)),
+                    '"' | '\\' => format!("\\{c}"),
+                    '/' if letters => "\\/".to_owned(),
+                    c if letters && (!c.is_ascii() || matches!(c, 'q' | 's')) => c
+                        .encode_utf16(&mut [0; 2])
+                        .iter()
+                        .map(|unit| format!("\\u{unit:04x}"))
+                        .collect(),
+                    c => c.to_string(),
+                })
+                .collect()
+        };
+        let mut texts = vec![value.to_owned()];
+        for depth in 1..=usize::from(JSON_DEPTH) {
+            texts = texts
+                .iter()
+                .flat_map(|text| {
+                    [(false, false), (false, true), (true, false), (true, true)]
+                        .map(|(special, letters)| level(text, special, letters))
+                })
+                .collect();
+            for text in &texts {
+                let every: String = text.bytes().map(|b| format!("%{b:02X}")).collect();
+                for text in [
+                    text,
+                    &utf8_percent_encode(text, UNRESERVED).to_string(),
+                    &every,
+                ] {
+                    assert!(text.len() <= secrets.longest);
+                    let input = format!("[{text}]");
+                    let out = mask(&secrets, input.as_bytes());
+                    assert_eq!(out, b"[<M>]", "depth {depth}: {text}");
+                }
+            }
+        }
+        // The bound is reached by the longest spelling of a quote.
+        let longest = "\\u005c".repeat(3) + "\\u0022";
+        let longest: String = longest.bytes().map(|b| format!("%{b:02x}")).collect();
+        assert_eq!(longest.len(), longest_spelling('"', JSON_DEPTH));
+        let quote = self::secrets(&[("\"", "<M>")]);
+        assert_eq!(mask(&quote, longest.as_bytes()), b"<M>");
     }
 
     /// Every encoding of one awkward value is masked, whichever escapes a host chose.
@@ -381,6 +556,9 @@ mod tests {
             utf8_percent_encode(value, UNRESERVED).to_string(),
             "a%22%5c%2f%25%2b+%c3%a9%f0%9f%98%80z".to_owned(),
             "a%5C%22%5C%5C/%25%2B%20%5Cu00e9%F0%9F%98%80z".to_owned(),
+            quoted(value, 2),
+            quoted(value, 3),
+            utf8_percent_encode(&quoted(value, 3), UNRESERVED).to_string(),
         ] {
             let input = format!("x{encoded}y");
             assert_eq!(
@@ -413,17 +591,83 @@ mod tests {
         assert_eq!(at_every_split(&percent, b"%41b %2541b Ab"), b"<1> <1> Ab");
     }
 
-    /// Text without a possible match leaves at once.
+    /// The forwarded amount depends on lengths and newlines, not on a resemblance.
     #[test]
-    fn holds_back_only_a_possible_match() {
-        let mut masker = Masker::new(secrets(&[("secret", "<M>")]));
-        assert_eq!(masker.push(b"data: hello\n\n"), b"data: hello\n\n");
-        assert_eq!(masker.push(b"data: sec"), b"data: ");
-        assert_eq!(masker.push(b"ond\n\n"), b"second\n\n");
-        assert_eq!(masker.push(b"sec"), b"");
-        assert_eq!(masker.push(b"ret"), b"<M>");
-        assert_eq!(masker.push(b"sec"), b"");
-        assert_eq!(masker.finish(), b"sec");
+    fn output_boundaries_reveal_nothing() {
+        let secrets = secrets(&[("secret-value", "<M>"), ("other", "<N>")]);
+        let hold = secrets.longest;
+        let sizes = |text: &[u8], chunk: usize| {
+            let mut masker = Masker::new(Arc::clone(&secrets));
+            let pushed = text.chunks(chunk).map(|part| push(&mut masker, part).len());
+            pushed.collect::<Vec<_>>()
+        };
+        for near in [
+            "secret-valu",
+            "s",
+            "othe",
+            "x secret-val",
+            "%73ecre",
+            "\\\\u0073e",
+            "\\",
+            "%",
+        ] {
+            for lines in [false, true] {
+                let near = format!("{near}{}", if lines { "\nab" } else { "" })
+                    .repeat(2 * hold / near.len());
+                let far = near.replace(|c: char| c != '\n', "z");
+                for chunk in [1, 7, 100, near.len()] {
+                    assert_eq!(sizes(near.as_bytes(), chunk), sizes(far.as_bytes(), chunk));
+                }
+            }
+        }
+        // Lines leave at once, and other text after a fixed distance.
+        let mut masker = Masker::new(Arc::clone(&secrets));
+        assert_eq!(
+            push(&mut masker, b"data: secret-valu\n\n"),
+            b"data: secret-valu\n\n"
+        );
+        assert_eq!(push(&mut masker, b"data: secret-value"), b"");
+        assert_eq!(push(&mut masker, &vec![b'z'; hold - 18]), b"");
+        assert_eq!(push(&mut masker, b"zz"), b"da");
+        masker.end();
+        assert!(push(&mut masker, b"").starts_with(b"ta: <M>zz"));
+    }
+
+    /// A chain of overlapping matches is one marker, and leaves the buffer as it grows.
+    #[test]
+    fn overlapping_stream_makes_progress() {
+        let secrets = secrets(&[("abab", "M")]);
+        let hold = secrets.longest;
+        let mut masker = Masker::new(secrets);
+        let mut out = Vec::new();
+        let mut settled = 0;
+        for i in 1..=10_000 {
+            out.extend(push(&mut masker, b"abab"));
+            // Each position is settled once, when it is old enough.
+            assert_eq!(masker.buffer.len() - masker.at, hold.min(4 * i));
+            assert!(masker.buffer.capacity() <= 2 * hold + 8);
+            settled = 4 * i - hold.min(4 * i);
+        }
+        assert!(settled > 9 * hold);
+        assert_eq!(out, b"M");
+        assert_eq!(push(&mut masker, b" end\n"), b" end\n");
+    }
+
+    /// Output stops at its limit instead of being checked afterwards.
+    #[test]
+    fn output_never_exceeds_its_limit() {
+        let secrets = secrets(&[("x", "<MARKER>")]);
+        let mut masker = Masker::new(secrets);
+        masker.feed(&[b'x'; 100]);
+        masker.end();
+        let mut out = Vec::new();
+        assert_eq!(masker.step(&mut out, 100), Progress::Full);
+        assert_eq!(out.len(), 96);
+        let mut out = Vec::new();
+        let mut masker = Masker::new(self::secrets(&[("x", "<MARKER>")]));
+        masker.feed(b"x-x-x\n");
+        assert_eq!(masker.step(&mut out, 20), Progress::Full);
+        assert_eq!(out, b"<MARKER>-<MARKER>-");
     }
 
     /// Markers are found, encoded for their place and bounded after replacement.
