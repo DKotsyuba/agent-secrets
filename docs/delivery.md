@@ -6,12 +6,15 @@ Linux x86-64 (`x86_64-unknown-linux-gnu`) is the only supported target. It is qu
 
 ## Install
 
-`install.sh` downloads one release, verifies its checksums and installs the binary for the current user. It accepts `--version`, `--repo`, `--home` and `--bin-dir`. Versions are kept side by side under the product home, and `agent-secrets` in the bin directory points to the selected one.
+`install.sh` downloads one release, verifies its checksums and installs the binary for the current user. It accepts `--version`, `--repo`, `--home` and `--bin-dir`. Versions are kept side by side under the product home, and `agent-secrets` in the bin directory is a small launcher that starts the selected one.
 
-The systemd unit runs `/usr/local/bin/agent-secrets`. An administrator copies the verified binary there:
+The systemd unit runs `/usr/local/bin/agent-secrets`. An administrator copies the verified binary there. Copy the binary itself, not the launcher, which depends on files in your home directory:
 
 ```sh
-sudo install -o root -g root -m 0755 "$HOME/.local/bin/agent-secrets" /usr/local/bin/agent-secrets
+version=0.2.1
+sudo install -o root -g root -m 0755 \
+  "$HOME/.agent-secrets/standalone/releases/$version/agent-secrets-x86_64-unknown-linux-gnu" \
+  /usr/local/bin/agent-secrets
 ```
 
 Continue with [service setup](operations.md#service-setup). Before replacing the binary of a running service, [back up the vault](operations.md#backup-and-restore) and read the [changelog](../CHANGELOG.md). An older version may not load newer vault state. A passkey vault starts locked after every restart.
