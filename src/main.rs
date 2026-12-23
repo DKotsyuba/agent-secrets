@@ -1,8 +1,9 @@
 //! Agent Secrets CLI and MCP entry points for the local vault service.
 mod client;
 mod daemon;
+mod proxy;
 mod response;
-mod run_output;
+mod run;
 mod tools;
 mod vault;
 use agent_mcp_delivery::{InstallOptions, install, use_version};
@@ -80,7 +81,7 @@ enum Commands {
     Init,
     /// List visible metadata. Legacy protected entries are disabled and can only be revoked.
     List,
-    /// Read the owner-only audit log.
+    /// Read the owner-only administration and use records.
     Audit,
     /// Create a trusted secret using a value read from piped stdin.
     Put {
@@ -97,6 +98,13 @@ enum Commands {
         uids: Vec<u32>,
         #[arg(long)]
         expires_at: Option<u64>,
+        /// Allow a lowercase host name, or `*.` and a name for every host one label
+        /// below it. Repeat for more hosts.
+        #[arg(long = "domain", value_name = "HOST")]
+        domains: Vec<String>,
+        /// Also allow the value in request bodies and WebSocket messages.
+        #[arg(long)]
+        body: bool,
     },
     /// Replace a secret value read from piped stdin at a known revision.
     Rotate {
@@ -121,9 +129,25 @@ enum Commands {
         #[arg(long = "uid")]
         uids: Vec<u32>,
     },
-    /// Give a trusted child process the actual secret values in its environment.
+    /// Replace the allowed hosts and the body permission at a known revision. Omit
+    /// all hosts to allow none, and omit --body to withdraw that permission.
+    Domains {
+        #[arg(value_parser = parse_name)]
+        name: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(..=9_007_199_254_740_991))]
+        revision: u64,
+        /// Allow a lowercase host name, or `*.` and a name for every host one label
+        /// below it. Repeat for more hosts.
+        #[arg(long = "domain", value_name = "HOST")]
+        domains: Vec<String>,
+        /// Also allow the value in request bodies and WebSocket messages.
+        #[arg(long)]
+        body: bool,
+    },
+    /// Run a command whose environment holds a marker in place of each secret.
     ///
-    /// Masking exact matches in stdout and stderr only mitigates accidental disclosure.
+    /// The service replaces markers in HTTPS and WSS requests to the hosts allowed
+    /// for the key. The command never receives a value.
     Run {
         #[arg(long = "secret", required = true, value_parser = parse_name)]
         secrets: Vec<String>,
@@ -332,35 +356,6 @@ async fn service_cli(req: Result<Value, &'static str>) -> ExitCode {
     }
 }
 
-/// Fetch trusted values for a single child and supervise its masked output.
-/// Reject names that can reach the loader or change command lookup before fetching any values.
-async fn run_trusted(names: Vec<String>, argv: Vec<OsString>) -> Result<ExitCode, &'static str> {
-    let (program, args) = argv.split_first().ok_or("invalid_request")?;
-    if names
-        .iter()
-        .any(|name| name == "PATH" || name.starts_with("LD_"))
-    {
-        return Err("invalid_request");
-    }
-    let mut secrets = Vec::with_capacity(names.len());
-    for name in names {
-        let mut data = client::call(json!({"op":"env", "name":name})).await?;
-        let Some(Value::String(value)) = data.as_object_mut().and_then(|obj| obj.remove("value"))
-        else {
-            return Err("unavailable");
-        };
-        let value = Zeroizing::new(value);
-        if !client::valid_value(&value) {
-            return Err("unavailable");
-        }
-        secrets.push((name, value));
-    }
-    let mut command = tokio::process::Command::new(program);
-    command.args(args);
-    run_output::run(command, &secrets)
-        .await
-        .map_err(|_| "unavailable")
-}
 /// Release qualification recorded in the embedded family manifest, so
 /// `doctor` and `get_status` report the same value the release tooling reads.
 /// An unreadable manifest fails closed to `not_verified`.
@@ -411,10 +406,13 @@ async fn main() -> ExitCode {
             mode,
             uids,
             expires_at,
+            domains,
+            body,
         } => service_cli(read_secret().map(|value| {
             let mut req = json!({
                 "op":"put", "name":name, "description":description, "project":project, "mode":mode,
-                "url":null, "method":null, "uids":uids, "expires_at":expires_at
+                "url":null, "method":null, "uids":uids, "expires_at":expires_at,
+                "domains":domains, "body":body
             });
             req["value"] = Value::String(value);
             req
@@ -441,13 +439,27 @@ async fn main() -> ExitCode {
             ))
             .await
         }
-        Commands::Run { secrets, command } => match run_trusted(secrets, command).await {
-            Ok(code) => code,
-            Err(code) => {
+        Commands::Domains {
+            name,
+            revision,
+            domains,
+            body,
+        } => {
+            service_cli(Ok(json!({
+                "op":"domains", "name":name, "revision":revision, "domains":domains, "body":body
+            })))
+            .await
+        }
+        Commands::Run { secrets, command } => {
+            let ran = match client::endpoint() {
+                Ok(endpoint) => run::run(endpoint, &secrets, &command).await,
+                Err(code) => Err(code),
+            };
+            ran.unwrap_or_else(|code| {
                 let _ = writeln!(io::stderr(), "{code}");
                 ExitCode::FAILURE
-            }
-        },
+            })
+        }
         Commands::SelfInstall {
             bundle,
             home,

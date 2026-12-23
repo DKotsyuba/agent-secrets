@@ -2,9 +2,48 @@
 
 ## Unreleased
 
+## 0.2.1
+
+### Added
+
+- A wildcard such as `*.example.com` in the allowed hosts of a key. It covers every
+  host exactly one label below the name. A vault with a wildcard does not load in
+  0.2.0, and Agent Hub needs 0.4.60 to show it.
+- Public releases for Linux x86-64 with an `install.sh` that verifies checksums.
+- A documentation index and a delivery guide.
+
+## 0.2.0
+
+### Added
+
+- A marker proxy in the service. It replaces markers with values in HTTPS and WSS
+  requests to allowed hosts and masks the values in responses. Each request is
+  checked against the current vault and recorded before it is sent.
+- Allowed hosts and a body permission for each key, set with `put` or the owner
+  operation `domains`, and shown by `list` and the MCP tool `list_secrets`. A key
+  without allowed hosts cannot be used.
+
+### Changed
+
+- `run` gives the command a marker instead of the value, together with proxy and
+  certificate settings. The command inherits stdout and stderr directly.
+- On a terminal, `run` leaves Ctrl-C and Ctrl-\ to the command and returns its status.
+- The packaged service may use IPv4 and IPv6 to connect to allowed hosts.
+- In passkey mode the owner UID administers keys only with a session through
+  the `hub` wrapper. Without one it lists and uses only keys granted to it, and
+  CLI administration returns `forbidden`. Legacy mode is unchanged.
+- Administration and key use have separate audit logs of 1000 records each.
+  Repeated use collapses into one record with a count, refusals carry a reason,
+  and successful `list` and `audit` calls are no longer recorded.
+- 0.1.4 state loads unchanged, but 0.1.4 cannot load state with the new fields.
 - `cargo xtask standard check` now runs `xtask/check-bridge-only.sh`, which
   refuses tracked code that writes text into an agent session without Agent
   Bridge.
+
+### Removed
+
+- The Unix operation `env` and the output masking of `run`. No operation returns a
+  credential value.
 
 ## 0.1.4
 

@@ -141,11 +141,11 @@ fn lowercase_hex(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Restrict Hub to credential administration, excluding raw use and nested wrappers.
+/// Restrict Hub to credential administration, excluding runs and nested wrappers.
 pub(crate) fn hub_request(req: &Value) -> Result<&Value, &'static str> {
     let inner = req.get("request").ok_or(INVALID)?;
     match inner["op"].as_str() {
-        Some("list" | "audit" | "put" | "grant" | "rotate" | "revoke") => Ok(inner),
+        Some("list" | "audit" | "put" | "grant" | "domains" | "rotate" | "revoke") => Ok(inner),
         _ => Err(INVALID),
     }
 }
@@ -177,7 +177,8 @@ impl Vault {
             }
             _ => return Err(FORBIDDEN),
         }
-        self.apply(uid, true, hub_request(req)?)
+        let inner = hub_request(req)?;
+        self.operate(uid, true, field(inner, "op")?, inner)
     }
 
     /// Dispatch validated owner control requests without changing credential grants.
@@ -209,7 +210,10 @@ impl Vault {
         }
         let hash = self.mode.authenticate(req)?;
         match op {
-            "vault_lock" => self.mode = Mode::Locked,
+            "vault_lock" => {
+                self.mode = Mode::Locked;
+                self.locks.send_replace(());
+            }
             "vault_logout" => {
                 if let Mode::Open { sessions, .. } = &mut self.mode {
                     sessions.retain(|s| s.hash.as_ref() != hash.as_ref());

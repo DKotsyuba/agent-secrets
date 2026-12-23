@@ -284,7 +284,7 @@ impl Fixture {
         );
     }
 
-    /// Checks env refusal and detects any accidental child execution through its stdout.
+    /// Checks run refusal and detects any accidental child execution through its stdout.
     fn refuses_run(&self, name: &str, code: &str) {
         self.refuses(
             &[
@@ -301,86 +301,65 @@ impl Fixture {
         );
     }
 
-    /// Checks the injected value inside the child and verifies its printed copy is masked.
-    fn assert_trusted_value(&self, value: &str) {
-        let output = self.call(
-            &[
-                "run",
-                "--secret",
-                "QA_TRUSTED",
-                "--",
-                "/bin/sh",
-                "-c",
-                "test \"$QA_TRUSTED\" = \"$1\" && printf %s \"$QA_TRUSTED\"",
-                "sh",
-                value,
-            ],
-            None,
-        );
-        assert_no_canaries(&output.stdout);
-        assert_no_canaries(&output.stderr);
-        assert!(output.status.success(), "trusted child failed");
-        assert!(
-            output.stdout == b"[REDACTED]",
-            "trusted child output was not masked"
-        );
-    }
-}
-
-/// Checks byte-for-byte output on both streams, stdin forwarding and a nonzero child exit.
-#[test]
-fn cli_run_masks_all_supplied_values_on_both_streams() {
-    let fixture = Fixture::start();
-    for (name, value) in [("QA_TRUSTED", ORIGINAL), ("QA_SECOND", ROTATED)] {
-        fixture.data(&["put", name], Some(value));
-    }
-
-    let script = r#"
-        IFS= read -r line || exit 98
-        printf '\377%s:' "$line"
-        printf '%s-' "${QA_TRUSTED%-*}"
-        printf '%s/%s/%s' "${QA_TRUSTED##*-}" "$QA_SECOND" "$QA_TRUSTED"
-        printf '\000%s:' "$line" >&2
-        printf '%s/%s/%s' "$QA_SECOND" "$QA_TRUSTED" "$QA_SECOND" >&2
-        block=0123456789abcdef
-        for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            block=$block$block
-        done
-        for i in 1 2 3 4; do
-            printf '%s%s' "$block" "$QA_TRUSTED"
-            printf '%s%s' "$block" "$QA_SECOND" >&2
-        done
-        exit 37
-    "#;
-    let output = fixture.call(
-        &[
+    /// Checks that a permitted run gives its child a marker and no value.
+    fn assert_runs(&self) {
+        let script = "printf %s \"$QA_TRUSTED\"; env >&2";
+        let args = [
             "run",
             "--secret",
             "QA_TRUSTED",
-            "--secret",
-            "QA_SECOND",
             "--",
             "/bin/sh",
             "-c",
             script,
-        ],
-        Some("ordinary input\n"),
-    );
+        ];
+        let output = self.call(&args, None);
+        assert_no_canaries(&output.stdout);
+        assert_no_canaries(&output.stderr);
+        assert!(output.status.success(), "child failed");
+        assert!(output.stdout.starts_with(b"AGENTSECRETS") && output.stdout.len() == 52);
+    }
+}
+
+/// Passes all bytes and stdin through, and keeps values out of the whole child environment.
+#[test]
+fn cli_run_gives_markers_and_inherits_streams() {
+    let fixture = Fixture::start();
+    for (name, value) in [("QA_TRUSTED", ORIGINAL), ("QA_SECOND", ROTATED)] {
+        fixture.data(&["put", name], Some(value));
+    }
+    let script = r#"
+        IFS= read -r line || exit 98
+        [ "$QA_TRUSTED" != "$QA_SECOND" ] || exit 97
+        printf '\377%s\000%s' "$line" "$QA_TRUSTED"
+        env >&2
+        exit 37
+    "#;
+    let args = [
+        "run",
+        "--secret",
+        "QA_TRUSTED",
+        "--secret",
+        "QA_SECOND",
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+    ];
+    let output = fixture.call(&args, Some("ordinary input\n"));
     assert_no_canaries(&output.stdout);
     assert_no_canaries(&output.stderr);
     assert_eq!(output.status.code(), Some(37));
-
-    let suffix = format!("{}[REDACTED]", "0123456789abcdef".repeat(4096)).repeat(4);
-    let prefix = b"ordinary input:[REDACTED]/[REDACTED]/[REDACTED]";
-    for (actual, first_byte) in [(&output.stdout, 0xff), (&output.stderr, 0)] {
-        let expected = [
-            [first_byte].as_slice(),
-            prefix.as_slice(),
-            suffix.as_bytes(),
-        ]
-        .concat();
-        assert!(*actual == expected, "masked output bytes differ");
-    }
+    assert!(
+        output
+            .stdout
+            .starts_with(b"\xffordinary input\0AGENTSECRETS")
+    );
+    let again = fixture.call(&args, Some("ordinary input\n"));
+    assert_ne!(
+        output.stdout, again.stdout,
+        "markers must differ between runs"
+    );
 }
 
 /// Asserts all persisted state files exclude the synthetic plaintext and returns bytes inspected.
@@ -448,10 +427,10 @@ fn cli_credential_lifecycle() {
         json!([{
             "name":"QA_TRUSTED", "description":"QA fixture", "project":"test-project",
             "mode":"trusted", "url":null, "method":null, "uids":[], "expires_at":null,
-            "revision":first_revision
+            "revision":first_revision, "domains":[], "body":false
         }])
     );
-    fixture.assert_trusted_value(ORIGINAL);
+    fixture.assert_runs();
     assert!(assert_state_ciphertext(&fixture.root.path().join("state")) > 0);
 
     let stale_revision = first_revision.to_string();
@@ -466,14 +445,17 @@ fn cli_credential_lifecycle() {
         None,
         "conflict",
     );
-    fixture.assert_trusted_value(ROTATED);
+    fixture.assert_runs();
     assert!(assert_state_ciphertext(&fixture.root.path().join("state")) > 0);
 
     let audit = fixture.data(&["audit"], None);
     let entries = audit.as_array().unwrap();
     for entry in entries {
         let fields = entry.as_object().unwrap();
+        // A run that opens is not a use of its keys.
         assert_eq!(fields.len(), 5);
+        assert!(entry["op"] != "run" && entry["op"] != "use");
+        assert!(entry["op"] != "list" && entry["op"] != "audit");
         assert!(entry["at"].is_u64() && entry["op"].is_string() && entry["ok"].is_boolean());
         assert_eq!(entry["uid"].as_u64(), Some(u64::from(fixture.uid)));
         assert!(
@@ -494,7 +476,7 @@ fn cli_credential_lifecycle() {
     let before_restart = fixture.data(&["list"], None);
     fixture.restart(fixture.uid);
     assert_eq!(fixture.data(&["list"], None), before_restart);
-    fixture.assert_trusted_value(ROTATED);
+    fixture.assert_runs();
     let current_revision = before_restart
         .as_array()
         .unwrap()
@@ -526,7 +508,7 @@ fn cli_credential_lifecycle() {
 fn cli_rejects_removed_endpoint_surface() {
     let fixture = Fixture::start();
     fixture.data(&["put", "QA_TRUSTED", "--mode", "trusted"], Some(ORIGINAL));
-    fixture.assert_trusted_value(ORIGINAL);
+    fixture.assert_runs();
 
     for args in [
         &[
@@ -604,6 +586,7 @@ fn socket_rejects_removed_endpoint_surface() {
         json!({"name":"QA_COMPAT"})
     );
 
+    fixture.wire_refuses(&json!({"op":"env","name":"QA_TRUSTED"}), "invalid_request");
     let request = json!({"op":"request","name":"QA_TRUSTED","body":null});
     fixture.wire_refuses(&request, "invalid_request");
     fixture.wire_refuses(
@@ -674,7 +657,7 @@ fn legacy_protected_record_is_inert() {
     let expected_list = json!([{
         "name":"QA_LEGACY", "description":"legacy fixture", "project":null,
         "mode":"protected", "url":null, "method":null, "uids":[fixture.uid],
-        "expires_at":null, "revision":1
+        "expires_at":null, "revision":1, "domains":[], "body":false
     }]);
     assert_eq!(fixture.data(&["list"], None), expected_list);
     assert_eq!(fixture.wire_data(&hub_list(None)), expected_list);
@@ -721,7 +704,7 @@ fn legacy_protected_record_is_inert() {
     assert_eq!(fixture.data(&["list"], None), json!([]));
 }
 
-/// Checks a granted caller retains env access when a restarted service has a different owner UID.
+/// Checks a granted caller can still run commands when a restarted service has a different owner UID.
 #[test]
 fn cli_restart_keeps_service_uid_distinct_from_owner() {
     let mut fixture = Fixture::start();
@@ -738,7 +721,7 @@ fn cli_restart_keeps_service_uid_distinct_from_owner() {
     // Choose a different configured principal without switching the process UID.
     fixture.restart(if fixture.uid == 0 { 1 } else { 0 });
     assert_eq!(fixture.data(&["list"], None), list);
-    fixture.assert_trusted_value(ORIGINAL);
+    fixture.assert_runs();
     fixture.refuses(&["audit"], None, "forbidden");
     fixture.refuses(
         &["revoke", "QA_TRUSTED", "--revision", &revision],
@@ -849,7 +832,7 @@ fn vault_migration_preserves_credentials_and_disables_legacy_bootstrap() {
     );
     assert_vault_status(&fixture, "legacy", false);
     assert_eq!(fixture.wire_data(&hub_list(None)), legacy_list);
-    fixture.assert_trusted_value(ROTATED);
+    fixture.assert_runs();
 
     let session = vault_session(&fixture, &activation);
     assert_vault_status(&fixture, "passkey", false);
@@ -860,7 +843,7 @@ fn vault_migration_preserves_credentials_and_disables_legacy_bootstrap() {
         &json!({"op":"hub","session":session,"request":{"op":"env","name":"QA_TRUSTED"}}),
         "invalid_request",
     );
-    fixture.assert_trusted_value(ROTATED);
+    fixture.assert_runs();
 
     // Restore the exact synthetic legacy key if activation removed it.
     fixture.stop();
@@ -887,7 +870,7 @@ fn vault_migration_preserves_credentials_and_disables_legacy_bootstrap() {
     let current = vault_session(&fixture, &vault_unlock(activation["key"].as_str().unwrap()));
     fixture.wire_refuses(&hub_list(Some(&session)), "forbidden");
     assert_eq!(fixture.wire_data(&hub_list(Some(&current))), legacy_list);
-    fixture.assert_trusted_value(ROTATED);
+    fixture.assert_runs();
     assert!(assert_state_ciphertext(&fixture.root.path().join("state")) > 0);
 }
 
@@ -989,6 +972,60 @@ fn vault_admin_requires_owner_peer_uid() {
         "forbidden",
     );
     fixture.wire_refuses(&json!({"op":"vault_keys","session":session}), "forbidden");
+}
+
+/// Drives the raw socket and CLI as the owner UID once the vault uses passkeys. Only
+/// the session wrapper may administer keys, including their allowed hosts.
+#[test]
+fn raw_owner_is_an_ordinary_peer_in_passkey_mode() {
+    let fixture = Fixture::start();
+    fixture.data(
+        &["put", "QA_TRUSTED", "--domain", "api.example.com"],
+        Some(ORIGINAL),
+    );
+    let before = fixture.data(&["list"], None);
+    assert_eq!(before[0]["domains"], json!(["api.example.com"]));
+    let revision = before[0]["revision"].as_u64().unwrap();
+    let session = vault_session(&fixture, &vault_activation());
+
+    assert_eq!(fixture.data(&["list"], None), json!([]));
+    let text = revision.to_string();
+    for (args, input) in [
+        (&["put", "QA_NEW"][..], Some(ROTATED)),
+        (
+            &["rotate", "QA_TRUSTED", "--revision", &text],
+            Some(ROTATED),
+        ),
+        (
+            &["grant", "QA_TRUSTED", "--revision", &text, "--uid", "0"],
+            None,
+        ),
+        (
+            &["domains", "QA_TRUSTED", "--revision", &text, "--body"],
+            None,
+        ),
+        (&["revoke", "QA_TRUSTED", "--revision", &text], None),
+        (&["audit"], None),
+    ] {
+        fixture.refuses(args, input, "forbidden");
+    }
+    fixture.refuses_run("QA_TRUSTED", "forbidden");
+
+    let hub = |request: Value| json!({"op":"hub","session":session,"request":request});
+    assert_eq!(fixture.wire_data(&hub(json!({"op":"list"}))), before);
+    fixture.wire_data(&hub(json!({"op":"domains","name":"QA_TRUSTED",
+        "revision":revision,"domains":["b.example"],"body":true})));
+    let after = fixture.wire_data(&hub(json!({"op":"list"})));
+    assert_eq!(
+        (&after[0]["domains"], &after[0]["body"]),
+        (&json!(["b.example"]), &json!(true))
+    );
+    let audit = fixture.wire_data(&hub(json!({"op":"audit"})));
+    assert!(
+        audit.as_array().unwrap().iter().any(|row| {
+            row["op"] == "domains" && row["ok"] == true && row.get("count").is_none()
+        })
+    );
 }
 
 /// Returns an ephemeral proof after checking its complete wire shape and lifetime.
@@ -1176,14 +1213,14 @@ fn vault_pairing_migrates_existing_legacy_state() {
     let setup = setup_request(&ticket);
     let session = vault_session(&fixture, &setup);
     assert_eq!(fixture.wire_data(&hub_list(Some(&session))), before);
-    fixture.assert_trusted_value(ORIGINAL);
+    fixture.assert_runs();
 
     fixture.use_key_file = false;
     fixture.restart(fixture.uid);
     assert_vault_status(&fixture, "passkey", true);
     let unlocked = vault_session(&fixture, &vault_unlock(setup["key"].as_str().unwrap()));
     assert_eq!(fixture.wire_data(&hub_list(Some(&unlocked))), before);
-    fixture.assert_trusted_value(ORIGINAL);
+    fixture.assert_runs();
     assert!(assert_state_ciphertext(&fixture.root.path().join("state")) > 0);
 }
 

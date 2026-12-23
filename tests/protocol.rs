@@ -208,11 +208,14 @@ fn eof_releases_stdio_process() {
 
 /// Bind a private Unix socket for a fixture that only speaks the product wire format.
 fn fixture_socket() -> (tempfile::TempDir, PathBuf, tokio::net::UnixListener) {
-    let dir = match std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP") {
-        Some(path) => tempfile::Builder::new().prefix("s").tempdir_in(path),
-        None => tempfile::Builder::new().prefix("s").tempdir(),
-    }
-    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP");
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(base.map_or_else(std::env::temp_dir, PathBuf::from))
+        .unwrap();
     let path = dir.path().join("s");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     (dir, path, listener)
@@ -272,7 +275,13 @@ async fn mcp_service_tools() {
             json!({
                 "name": format!("KEY_{n:02}"), "description":"Untrusted\nlabel",
                 "project":null,"mode":if n == 17 { "protected" } else { "trusted" },
-                "url":null,"method":null,"uids":[],"expires_at":(n == 17).then_some(0),"revision":1
+                "url":null,"method":null,"uids":[],"expires_at":(n == 17).then_some(0),"revision":1,
+                "domains":match n {
+                    0 => vec!["api.example.com".to_owned(), "b.example".to_owned()],
+                    1 => (0..32).map(|i| format!("host-{i}.example.com")).collect(),
+                    _ => Vec::new(),
+                },
+                "body":n == 0
             })
         })
         .collect::<Vec<_>>();
@@ -296,9 +305,16 @@ async fn mcp_service_tools() {
             let page = first["content"][0]["text"].as_str().unwrap();
             assert_eq!(first["isError"], false, "{page}");
             assert!(
-                page.contains("KEY_00 | trusted | \"Untrusted\\nlabel\""),
+                page.contains(
+                    "KEY_00 | trusted | domains=api.example.com,b.example | body | \"Untrusted\\nlabel\"\n"
+                ),
                 "{page}"
             );
+            assert!(
+                page.contains("KEY_01 | trusted | domains=[32 omitted] | \"Untrusted"),
+                "{page}"
+            );
+            assert!(page.contains("KEY_02 | trusted | domains=none | \"Untrusted"));
             assert!(page.contains("Next page: list_secrets after=KEY_15"));
             assert!(!page.contains("KEY_16"));
             let second = client
@@ -311,10 +327,12 @@ async fn mcp_service_tools() {
             let second = serde_json::to_value(second).unwrap();
             let page = second["content"][0]["text"].as_str().unwrap();
             assert_eq!(second["isError"], false, "{page}");
-            assert!(page.contains("KEY_17 | protected (disabled) | expires_at=0"));
+            assert!(page.contains("KEY_17 | protected (disabled) | expires_at=0 | \"Untrusted"));
             assert!(!page.contains("KEY_15"));
             assert!(!page.contains("Next page"));
-            for tool in ["env", "grant", "rotate", "put", "revoke", "audit"] {
+            for tool in [
+                "env", "grant", "domains", "rotate", "put", "revoke", "audit",
+            ] {
                 assert!(
                     client
                         .call_tool(CallToolRequestParams::new(tool))
@@ -337,7 +355,7 @@ async fn mcp_service_tools() {
     .expect("MCP fixture deadline");
 }
 
-/// Verify the grant wire shape, bare CLI data and fixed errors including protected value refusal.
+/// Verify the grant and run wire shapes, bare CLI data and fixed errors.
 #[tokio::test]
 async fn cli_grants_and_trusted_runner() {
     use serde_json::json;
@@ -355,15 +373,26 @@ async fn cli_grants_and_trusted_runner() {
                     json!({"op":"grant","name":"KEY","revision":3,"uids":[]}),
                     json!({"ok":false,"error":"conflict"}),
                 ),
+                (
+                    json!({"op":"domains","name":"KEY","revision":4,
+                        "domains":["api.example.com","b.example"],"body":true}),
+                    json!({"ok":true,"data":{"name":"KEY"}}),
+                ),
+                (
+                    json!({"op":"domains","name":"KEY","revision":5,"domains":[],"body":false}),
+                    json!({"ok":true,"data":{"name":"KEY"}}),
+                ),
                 (json!({"op":"list"}), json!({"ok":true,"data":[]})),
                 (json!({"op":"audit"}), json!({"ok":true,"data":[]})),
                 (
-                    json!({"op":"env","name":"PROTECTED"}),
+                    json!({"op":"run","names":["PROTECTED"]}),
                     json!({"ok":false,"error":"forbidden"}),
                 ),
                 (
-                    json!({"op":"env","name":"FIXTURE"}),
-                    json!({"ok":true,"data":{"value":"fixture-value"}}),
+                    json!({"op":"run","names":["FIXTURE"]}),
+                    json!({"ok":true,"data":{"run":"00","ca":"","keys":[
+                        {"name":"FIXTURE","marker":"fixture-marker","domains":[]}
+                    ]}}),
                 ),
             ],
         );
@@ -395,6 +424,23 @@ async fn cli_grants_and_trusted_runner() {
             assert!(!stale.status.success());
             assert!(stale.stdout.is_empty());
             assert_eq!(stale.stderr, b"conflict\n");
+            for args in [
+                &[
+                    "domains",
+                    "KEY",
+                    "--revision",
+                    "4",
+                    "--domain",
+                    "api.example.com",
+                    "--domain",
+                    "b.example",
+                    "--body",
+                ][..],
+                &["domains", "KEY", "--revision", "5"],
+            ] {
+                let output = fixture_command(&path).args(args).output().await.unwrap();
+                assert!(output.status.success());
+            }
             for command in ["list", "audit"] {
                 let output = fixture_command(&path).arg(command).output().await.unwrap();
                 assert!(output.status.success());
@@ -428,7 +474,7 @@ async fn cli_grants_and_trusted_runner() {
                     "--",
                     "sh",
                     "-c",
-                    "test \"$FIXTURE\" = fixture-value && test \"$1\" = literal && exit 42",
+                    "test \"$FIXTURE\" = fixture-marker && test \"$1\" = literal && exit 42",
                     "test",
                     "literal",
                 ])
@@ -495,7 +541,20 @@ async fn cli_refuses_untrusted_endpoint_configuration() {
 async fn cli_run_refuses_loader_and_path_secrets() {
     let (_dir, path, listener) = fixture_socket();
     tokio::time::timeout(Duration::from_secs(10), async {
-        for forbidden in ["PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_CUSTOM"] {
+        for forbidden in [
+            "PATH",
+            "LD_PRELOAD",
+            "LD_CUSTOM",
+            "HTTPS_PROXY",
+            "WSS_PROXY",
+            "NO_PROXY",
+            "NODE_USE_ENV_PROXY",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+        ] {
             let output = fixture_command(&path)
                 .args([
                     "run",
@@ -523,4 +582,105 @@ async fn cli_run_refuses_loader_and_path_secrets() {
     })
     .await
     .expect("reserved environment names must be rejected before connecting to the fixture");
+}
+
+/// A killed runner cannot clean up, but the kernel closes the connection that holds the
+/// run, even while its child is still alive.
+#[tokio::test]
+async fn killed_runner_releases_its_run() {
+    use serde_json::json;
+    use tokio::io::AsyncReadExt as _;
+
+    let (_dir, path, listener) = fixture_socket();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut runner = fixture_command(&path)
+            .args(["run", "--secret", "KEY", "--", "/bin/sh", "-c"])
+            .arg("echo $$; exec /bin/sleep 30")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut lease = BufReader::new(socket);
+        let mut line = String::new();
+        lease.read_line(&mut line).await.unwrap();
+        let reply = json!({"ok":true,"data":{"run":"00","ca":"","keys":[
+            {"name":"KEY","marker":"marker","domains":[]}
+        ]}});
+        let reply = format!("{reply}\n");
+        lease.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        let mut output = BufReader::new(runner.stdout.take().unwrap());
+        let mut child = String::new();
+        output.read_line(&mut child).await.unwrap();
+        let child = rustix::process::Pid::from_raw(child.trim().parse().unwrap()).unwrap();
+        let open = tokio::time::timeout(Duration::from_millis(200), lease.read_u8()).await;
+        assert!(open.is_err(), "the run ended early");
+
+        runner.start_kill().unwrap();
+        assert!(lease.read_u8().await.is_err());
+        assert!(rustix::process::test_kill_process(child).is_ok());
+        rustix::process::kill_process(child, rustix::process::Signal::KILL).unwrap();
+    })
+    .await
+    .expect("killed runner deadline");
+}
+
+/// On a terminal, Ctrl-C belongs to the command: one that handles it keeps running, and
+/// one that does not ends the run with the status of the signal.
+#[tokio::test]
+async fn terminal_interrupt_is_left_to_the_command() {
+    use serde_json::json;
+
+    let reply = json!({"ok":true,"data":{"run":"00","ca":"","keys":[
+        {"name":"KEY","marker":"marker","domains":[]}
+    ]}});
+    // Some shells end `read` when a trapped signal arrives.
+    let handles = "trap 'echo caught' INT; echo ready; \
+        until [ \"$line\" = end ]; do read -r line && echo \"got $line\"; done; exit 7";
+    let ordinary = "echo ready; exec sleep 30";
+    for (command, status) in [(handles, 7), (ordinary, 130)] {
+        let (_dir, path, listener) = fixture_socket();
+        // `script` runs its command on a new pseudo-terminal and returns its status.
+        let line = "exec \"$RUNNER\" run --secret KEY -- /bin/sh -c \"$COMMAND\"";
+        let mut script = tokio::process::Command::new("script")
+            .args(["-q", "-e", "-c", line, "/dev/null"])
+            .env("SHELL", "/bin/sh")
+            .env("RUNNER", binary())
+            .env("COMMAND", command)
+            .env("AGENT_SECRETS_SOCKET", &path)
+            .env(
+                "AGENT_SECRETS_SERVER_UID",
+                rustix::process::geteuid().as_raw().to_string(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut lease = BufReader::new(socket);
+            lease.read_line(&mut String::new()).await.unwrap();
+            let reply = format!("{reply}\n");
+            lease.get_mut().write_all(reply.as_bytes()).await.unwrap();
+
+            let mut keys = script.stdin.take().unwrap();
+            let mut screen = BufReader::new(script.stdout.take().unwrap()).lines();
+            let mut wait_for = async |text: &str| {
+                while !screen.next_line().await.unwrap().unwrap().contains(text) {}
+            };
+            wait_for("ready").await;
+            keys.write_all(b"\x03").await.unwrap();
+            if status == 7 {
+                wait_for("caught").await;
+                // Longer than the grace period after a forwarded signal.
+                tokio::time::sleep(Duration::from_millis(1300)).await;
+                keys.write_all(b"more\n").await.unwrap();
+                wait_for("got more").await;
+                keys.write_all(b"end\n").await.unwrap();
+            }
+            assert_eq!(script.wait().await.unwrap().code(), Some(status));
+        })
+        .await
+        .expect("terminal deadline");
+    }
 }

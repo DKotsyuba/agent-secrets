@@ -1,70 +1,53 @@
 # Agent Secrets
 
-Agent Secrets manages credentials for agents on one Linux host. A service
-running under a dedicated Unix UID stores the credentials and enforces access
-per key. The CLI and stdio MCP server connect over a Unix socket.
+Coding agents need API keys to do real work, but a key placed in an environment variable or a file can end up in a log, a commit or a prompt. Agent Secrets keeps the keys inside a separate Linux service. A command gets a harmless marker instead of the key, and the service swaps in the real value only on the way to a host you allowed.
 
-Trusted keys give a permitted process the actual value in its environment.
-`agent-secrets run` masks exact injected values in the command's stdout and
-stderr, including matches split across writes. The default marker is
-`[REDACTED]`. Masking reduces accidental disclosure. Use the runner only when
-the process, its descendants and the account running it can handle the value.
+## What you can do
 
-A project label organizes keys. Linux UIDs determine who can use them, so agents
-sharing a UID share the same access across projects.
+- **Keep values away from agents.** No command, tool or API returns a stored value. Printing the variable shows only a marker that stops working when the command ends.
+- **Limit where each key can go.** Give every key a list of hosts such as `api.example.com` or `*.example.com`. Requests to other hosts carry only the marker.
+- **Decide who can use a key.** Grant each key to specific Linux accounts, withdraw it at any time and review its use in the audit.
+- **Leave scripts unchanged.** Programs read the usual variable, such as `OPENAI_API_KEY`, so the same script runs in CI with the real value.
 
-Agent Secrets 0.1.4 removes protected HTTPS forwarding and the loopback proxy.
-Existing protected keys stay encrypted and disabled. See the
-[upgrade policy](docs/operations.md#upgrade-from-protected-forwarding).
+## Quick start
 
-## Install and set up
-
-For a fresh Linux installation, have the host administrator install the
-binary and configure the service, owner UID and trusted socket. The service
-starts locked and uninitialized without vault key files. As the configured
-owner, run `agent-secrets init` in a private interactive terminal, enter the
-one-time code in your trusted Agent Hub, and enroll a passkey and recovery
-secret. Fresh setup uses Agent Secrets 0.1.4 and Agent Hub 0.4.57.
-Follow the [service setup and owner walkthrough](docs/operations.md#service-setup).
-For an existing legacy vault, follow the
-[upgrade procedure](docs/operations.md#upgrade-a-legacy-vault) before editing
-the installed unit.
-
-## CLI example
-
-After setting up and opening the vault, run
-`agent-secrets list` to see accessible metadata. The CLI and MCP use the
-system socket and configured service UID by default. This owner example creates
-a key and grants it to the example UID `2001`. Replace the UID with the
-intended account's numeric UID. Supply the value from an owner-private file
-through stdin.
+Requires Linux x86-64 and `curl`. Install version `0.2.1` and verify the binary:
 
 ```sh
-agent-secrets put EXAMPLE_API --description "Example API" --project demo \
-  --uid 2001 < /path/to/private/value
+curl -fsSL https://github.com/DKotsyuba/agent-secrets/releases/download/v0.2.1/install.sh | bash -s -- --version 0.2.1 --repo DKotsyuba/agent-secrets
+"$HOME/.local/bin/agent-secrets" --version
 ```
 
-A permitted account can then supply the credential to its trusted command.
+You should see `agent-secrets 0.2.1`. The installer verifies checksums. It starts no service and changes no system settings.
+
+Keys live in a system service under its own account, which a host administrator sets up once. Follow [service setup](docs/operations.md#service-setup). Passkey setup and key administration need Agent Hub 0.4.60 or newer, which is not in the public Hub releases yet.
+
+With the service running and a key granted to your account, use it without seeing it:
 
 ```sh
-agent-secrets run --secret EXAMPLE_API -- /path/to/trusted-command
+agent-secrets run --secret EXAMPLE_API -- sh -c \
+  'curl -H "Authorization: Bearer $EXAMPLE_API" https://api.example.com/v1/status'
 ```
 
-Use [the CLI reference](docs/operations.md#cli) for rotation, grant changes,
-revocation and trusted commands. For MCP registration and
-optional Hub administration, follow the [operator guide](docs/operations.md).
+## How it fits
 
-## MCP tools
+You ask an agent to check usage at a provider. The agent sees that `EXAMPLE_API` exists and may be sent to `api.example.com`, then runs a script through `agent-secrets run`. The script sends the marker as if it were the key. The service checks the account, the key and the host, records the use, puts the real value into the request and masks it in the response.
 
-| Tool | Purpose |
-| --- | --- |
-| `get_status` | Report server identity and status. |
-| `list_secrets` | List key metadata visible to the caller's Unix UID. |
+Agent Secrets works alongside the rest of the local stack:
 
-## Development
+- **Agent Hub** is where the owner unlocks the vault with a passkey, adds keys, sets hosts and grants, and reads the audit.
+- **Claude Code, Codex and other MCP clients** can list key names and allowed hosts, never values.
+- **Agent Run** workers use the keys granted to their Linux account.
 
-Read [AGENTS.md](AGENTS.md) and the [architecture](docs/architecture.md) before
-changing the service boundary or tool contract. Run
-`cargo nextest run -p agent-secrets --offline --locked` for focused checks with
-prepared dependencies and `cargo xtask check` for the full gate. See
-[SECURITY.md](SECURITY.md) for credential handling and reporting.
+## Limits
+
+Markers work in HTTPS and secure WebSocket requests over HTTP/1.1 on port 443, from programs that honor the standard proxy and certificate settings. They do not work for databases, SSH, gRPC or APIs that sign requests with the key, such as AWS. A process that may use a key can still do anything the key permits at its allowed hosts. See [running a command](docs/operations.md#run-a-command) and the [security boundary](SECURITY.md).
+
+## Documentation
+
+- [Documentation index](docs/index.md) — full map of guides, contracts and references
+- [Operations](docs/operations.md) — service setup, CLI, upgrades, MCP registration, backup and recovery
+- [Architecture](docs/architecture.md) — authorization, socket protocol, marker proxy and vault modes
+- [Delivery and development](docs/delivery.md) — checks, packaging, releases and platform support
+- [Security boundary](SECURITY.md) — trust model and private reporting
+- [Agent instructions](AGENTS.md) · [Agent skill](skills/agent-secrets/SKILL.md) · [Changelog](CHANGELOG.md)

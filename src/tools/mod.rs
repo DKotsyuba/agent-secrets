@@ -1,5 +1,5 @@
 //! Authoritative MCP catalog and dispatch, for status and metadata only.
-use crate::{SecretMode, client, response::Templates};
+use crate::{SecretMode, client, response::Templates, vault};
 use agent_mcp_presentation::Renderer;
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 const NAME_PATTERN: &str = "^[A-Z][A-Z0-9_]{0,63}$";
 const LIST_ROWS: usize = 16;
 const DESCRIPTION_BYTES: usize = 192;
+const DOMAINS_BYTES: usize = 96;
 const ERROR_TEXT_BYTES: usize = 2048;
 
 /// Export the same discovery definitions the server uses.
@@ -18,7 +19,7 @@ pub fn definitions() -> Vec<Value> {
         json!({"name":"get_status", "description":"Report the product identity and release qualification. Read-only; works without the vault service.",
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}),
-        json!({"name":"list_secrets", "description":"List granted secret metadata by name. Lists up to 16 entries per page. Use the last returned name as after to continue. Pages reflect current grants.",
+        json!({"name":"list_secrets", "description":"List granted secret metadata by name, including the allowed domains and body permission. Lists up to 16 entries per page. Use the last returned name as after to continue. Pages reflect current grants.",
         "inputSchema":{"type":"object","properties":{
             "after":{"type":["string","null"],"pattern":NAME_PATTERN,"description":"Return names strictly after this name. Omit for the first page."}
         },"additionalProperties":false},
@@ -92,6 +93,8 @@ struct Metadata {
     mode: SecretMode,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     expires_at: Option<u64>,
+    domains: Vec<String>,
+    body: bool,
 }
 
 /// Validated metadata projected for agent use with a bounded display label.
@@ -102,6 +105,8 @@ struct SecretRow<'a> {
     project: Option<&'a str>,
     mode: &'static str,
     expires_at: Option<u64>,
+    domains: Option<String>,
+    body: bool,
 }
 
 /// Bounded rows and their exact continuation name.
@@ -150,6 +155,8 @@ async fn list_secrets(args: Value, templates: &Templates) -> CallToolResult {
                 SecretMode::Protected => "protected (disabled)",
             },
             expires_at: entry.expires_at,
+            domains: (entry.mode == SecretMode::Trusted).then(|| domains_label(&entry.domains)),
+            body: entry.body,
         })
         .collect();
     let view = ListView {
@@ -169,6 +176,7 @@ async fn list_secrets(args: Value, templates: &Templates) -> CallToolResult {
 /// Verify exact identifiers and metadata limits before presentation.
 fn valid_metadata(entry: &Metadata) -> bool {
     client::valid_name(&entry.name)
+        && vault::valid_domains(&entry.domains)
         && entry.description.len() <= 512
         && entry.project.as_ref().is_none_or(|project| {
             (1..=64).contains(&project.len())
@@ -189,6 +197,18 @@ fn description_label(description: &str) -> Option<String> {
     } else {
         "[description omitted]".to_owned()
     })
+}
+
+/// Join validated host names, or give their number if they exceed the display budget.
+fn domains_label(domains: &[String]) -> String {
+    let label = domains.join(",");
+    if label.is_empty() {
+        "none".to_owned()
+    } else if label.len() <= DOMAINS_BYTES {
+        label
+    } else {
+        format!("[{} omitted]", domains.len())
+    }
 }
 
 /// Encode a JSON value on one display line, making control and bidi formatting visible.
@@ -237,4 +257,33 @@ fn text_result(text: String, is_error: bool) -> CallToolResult {
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     result.is_error = Some(is_error);
     result
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "Test assertions")]
+mod tests {
+    use super::*;
+
+    /// A full page of the longest rows still fits the default page budget.
+    #[test]
+    fn longest_page_fits_the_budget() {
+        let name = "A".repeat(64);
+        let view = ListView {
+            returned: LIST_ROWS,
+            rows: (0..LIST_ROWS)
+                .map(|_| SecretRow {
+                    name: &name,
+                    description: Some("d".repeat(DESCRIPTION_BYTES)),
+                    project: Some(&name),
+                    mode: "trusted",
+                    expires_at: Some(u64::MAX),
+                    domains: Some("h".repeat(DOMAINS_BYTES)),
+                    body: true,
+                })
+                .collect(),
+            cursor: Some(&name),
+        };
+        let templates = Templates::new(&super::templates()).unwrap();
+        assert!(templates.render("list_secrets", &view).is_ok());
+    }
 }

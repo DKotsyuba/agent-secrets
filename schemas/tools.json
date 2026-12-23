@@ -21,7 +21,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "List granted secret metadata by name. Lists up to 16 entries per page. Use the last returned name as after to continue. Pages reflect current grants.",
+    "description": "List granted secret metadata by name, including the allowed domains and body permission. Lists up to 16 entries per page. Use the last returned name as after to continue. Pages reflect current grants.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

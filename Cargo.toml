@@ -4,7 +4,7 @@ default-members = ["."]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.4"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT"
@@ -45,6 +45,15 @@ fs2 = "0.4"
 zeroize = "1"
 tempfile = "3"
 rustix = { version = "1", features = ["process", "fs", "net"] }
+hyper = { version = "1.13.1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+http-body-util = "0.1.5"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8.5"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+base64 = "0.23.1"
+percent-encoding = "2.3.2"
 
 [dev-dependencies]
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }

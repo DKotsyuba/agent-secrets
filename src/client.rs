@@ -59,7 +59,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_')
 }
 
-/// Check secret encoding rules before upload or use as a child environment value.
+/// Check secret encoding rules before upload.
 pub(crate) fn valid_value(value: &str) -> bool {
     value.len() <= MAX_VALUE && !value.chars().any(char::is_control)
 }
@@ -120,30 +120,38 @@ fn default_uid() -> Result<u32, &'static str> {
     parse_uid(uid.trim_ascii())
 }
 
+/// The service socket and the only UID allowed to answer on it.
+#[derive(Clone)]
+pub(crate) struct Endpoint {
+    pub(crate) path: PathBuf,
+    pub(crate) server_uid: u32,
+}
+
 /// Select either the explicit environment pair or the administrator's fixed defaults.
-fn endpoint() -> Result<(PathBuf, u32), &'static str> {
-    match (
+pub(crate) fn endpoint() -> Result<Endpoint, &'static str> {
+    let (path, server_uid) = match (
         env::var_os("AGENT_SECRETS_SOCKET"),
         env::var_os("AGENT_SECRETS_SERVER_UID"),
     ) {
-        (None, None) => Ok((PathBuf::from(DEFAULT_SOCKET), default_uid()?)),
+        (None, None) => (PathBuf::from(DEFAULT_SOCKET), default_uid()?),
         (Some(path), Some(uid)) if !path.is_empty() => {
             let uid = uid.to_str().ok_or("unavailable")?;
-            Ok((PathBuf::from(path), parse_uid(uid)?))
+            (PathBuf::from(path), parse_uid(uid)?)
         }
-        _ => Err("unavailable"),
-    }
+        _ => return Err("unavailable"),
+    };
+    Ok(Endpoint { path, server_uid })
 }
 
-/// Verify and exchange one bounded UTF-8 JSON frame in each direction.
+/// Verify the service, exchange one bounded UTF-8 JSON frame in each direction and
+/// keep the connection open for operations that continue on it.
 async fn exchange(
-    path: &Path,
-    server_uid: u32,
+    Endpoint { path, server_uid }: &Endpoint,
     frame: RequestFrame,
-) -> Result<Value, &'static str> {
-    check_socket(path, server_uid)?;
+) -> Result<(UnixStream, Value), &'static str> {
+    check_socket(path, *server_uid)?;
     let mut socket = UnixStream::connect(path).await.map_err(|_| "unavailable")?;
-    if socket.peer_cred().map_err(|_| "unavailable")?.uid() != server_uid {
+    if socket.peer_cred().map_err(|_| "unavailable")?.uid() != *server_uid {
         return Err("unavailable");
     }
 
@@ -152,11 +160,11 @@ async fn exchange(
         .await
         .map_err(|_| "unavailable")?;
     drop(frame);
-    // The daemon can already have replied and closed after receiving the line.
-    let _ = socket.shutdown().await;
 
+    // The service sends nothing after its reply until the client speaks again.
+    let mut reader = BufReader::new(socket);
     let mut frame = Zeroizing::new(Vec::new());
-    BufReader::new(socket)
+    (&mut reader)
         .take(MAX_FRAME as u64)
         .read_until(b'\n', &mut frame)
         .await
@@ -165,7 +173,7 @@ async fn exchange(
         return Err("unavailable");
     }
     let reply: Value = serde_json::from_slice(&frame).map_err(|_| "unavailable")?;
-    decode_reply(reply)
+    Ok((reader.into_inner(), decode_reply(reply)?))
 }
 
 /// Split the owned response envelope and expose only fixed protocol errors.
@@ -192,20 +200,27 @@ fn decode_reply(reply: Value) -> Result<Value, &'static str> {
     }
 }
 
+/// Send a request and return its data together with the open connection.
+pub(crate) async fn request(
+    endpoint: &Endpoint,
+    req: Value,
+) -> Result<(UnixStream, Value), &'static str> {
+    let req = Request(req);
+    let mut frame = RequestFrame(Zeroizing::new(Vec::new()));
+    serde_json::to_writer(&mut frame, &req.0).map_err(|_| "invalid_request")?;
+    drop(req);
+    frame.0.push(b'\n');
+    timeout(Duration::from_secs(30), exchange(endpoint, frame))
+        .await
+        .map_err(|_| "unavailable")?
+}
+
 /// Connect using the configured socket and expected UID, returning data only.
 /// Suppress endpoints from older list replies during rollout. Configuration,
 /// transport and malformed replies use the fixed unavailable code.
 pub(crate) async fn call(req: Value) -> Result<Value, &'static str> {
     let list = req["op"] == "list";
-    let req = Request(req);
-    let (path, server_uid) = endpoint()?;
-    let mut frame = RequestFrame(Zeroizing::new(Vec::new()));
-    serde_json::to_writer(&mut frame, &req.0).map_err(|_| "invalid_request")?;
-    drop(req);
-    frame.0.push(b'\n');
-    let mut data = timeout(Duration::from_secs(30), exchange(&path, server_uid, frame))
-        .await
-        .map_err(|_| "unavailable")??;
+    let (_, mut data) = request(&endpoint()?, req).await?;
     if list {
         for row in data.as_array_mut().ok_or("unavailable")? {
             let fields = row.as_object_mut().ok_or("unavailable")?;
