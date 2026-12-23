@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0
+
 ### Added
 
 - A marker proxy in the service. It replaces markers with values in HTTPS and WSS

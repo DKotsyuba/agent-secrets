@@ -5,7 +5,7 @@
 The CLI and MCP are clients of the local Linux service. A client-only
 installation connects to an existing service. First-time setup requires the
 running service, its configured owner UID and a trusted socket. Use Agent
-Secrets 0.1.4 and Agent Hub 0.4.57 for fresh setup. For a legacy master-key vault,
+Secrets 0.2.0 and Agent Hub 0.4.59 for fresh setup. For a legacy master-key vault,
 follow the [legacy upgrade procedure](#upgrade-a-legacy-vault).
 The standalone owner flow uses the CLI and Hub. It requires no agent or MCP
 registration.

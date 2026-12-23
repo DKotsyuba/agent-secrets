@@ -24,7 +24,7 @@ binary and configure the service, owner UID and trusted socket. The service
 starts locked and uninitialized without vault key files. As the configured
 owner, run `agent-secrets init` in a private interactive terminal, enter the
 one-time code in your trusted Agent Hub, and enroll a passkey and recovery
-secret. Fresh setup uses Agent Secrets 0.1.4 and Agent Hub 0.4.57.
+secret. Fresh setup uses Agent Secrets 0.2.0 and Agent Hub 0.4.59.
 Follow the [service setup and owner walkthrough](docs/operations.md#service-setup).
 For an existing legacy vault, follow the
 [upgrade procedure](docs/operations.md#upgrade-a-legacy-vault) before editing
