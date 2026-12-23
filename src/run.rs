@@ -526,6 +526,7 @@ async fn supervise(
 mod tests {
     use super::*;
     use crate::proxy::tests::{API, Fixture, PLAIN, echo, trusting};
+    use rustix::fs::OFlags;
     use std::{fs, path::Path};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
@@ -591,6 +592,18 @@ mod tests {
     /// the run ends with the runner.
     #[tokio::test]
     async fn child_environment_holds_markers_only() {
+        // A CI runner can pass its own descriptors to every process. They are not ours.
+        let inherited: Vec<u32> = fs::read_dir("/proc/self/fdinfo")
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                let info = fs::read_to_string(entry.path()).ok()?;
+                let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
+                let flags = u32::from_str_radix(flags.trim(), 8).unwrap();
+                let close_on_exec = flags & OFlags::CLOEXEC.bits() != 0;
+                (!close_on_exec).then(|| entry.file_name().to_str().unwrap().parse().unwrap())
+            })
+            .collect();
         let fixture = Fixture::start(echo).await;
         fixture.put("KEY", PLAIN, &[API], false);
         let (dir, endpoint) = fixture.listen();
@@ -632,7 +645,8 @@ mod tests {
         let fds = read("fds");
         assert!(
             fds.lines()
-                .all(|fd| fd.parse::<u32>().unwrap() < 3 || fd == "10"),
+                .map(|fd| fd.parse().unwrap())
+                .all(|fd: u32| fd < 3 || fd == 10 || inherited.contains(&fd)),
             "{fds}"
         );
 
