@@ -110,9 +110,10 @@ fn valid_rule(rule: &str) -> bool {
 /// Whether a list of allowed hosts covers an exact host name.
 pub(crate) fn allows(rules: &[String], host: &str) -> bool {
     let parent = host.split_once('.').map(|(_, parent)| parent);
-    rules
-        .iter()
-        .any(|rule| rule == host || rule.strip_prefix("*.").is_some_and(|p| Some(p) == parent))
+    valid_domain(host)
+        && rules
+            .iter()
+            .any(|rule| rule == host || rule.strip_prefix("*.").is_some_and(|p| Some(p) == parent))
 }
 
 /// Accept a bounded list of unique allowed hosts. An empty list permits no use.
@@ -1215,7 +1216,9 @@ mod tests {
             "api.badexample.com",
             "badexample.com",
             "api.example.com.evil.dev",
-            ".example.org",
+            ".example.com",
+            "*.example.com",
+            "-.example.com",
             "sub.exact.test.dev",
             "com",
             "",
