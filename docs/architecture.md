@@ -41,13 +41,11 @@ The destination policy of a key consists of two fields:
 - `body` also permits the value in request bodies and client WebSocket
   messages. It defaults to false.
 
-The vault checks this policy in an internal call for the marker proxy, which
-is not available yet. The call decides all keys of one request together,
-releases values only after their use is durably recorded and releases nothing
-if one key is refused. The policy does not restrict `env` or `run`.
+The vault checks this policy for every request of the [marker
+proxy](#marker-proxy). It decides all keys of one request together, releases
+values only after their use is durably recorded and releases nothing if one key
+is refused. No operation returns a value to a client.
 
-Trusted use delivers the actual value to the CLI runner for injection into
-the child process environment. The process can pass it on or disclose it.
 Legacy protected records remain encrypted and reserve their names until
 revoked. They are disabled for all UIDs, including the owner. Only a caller with
 owner authority can list their redacted metadata or revoke them.
@@ -60,7 +58,8 @@ they use `/run/agent-secrets/secrets.sock` and the numeric UID in the root-owned
 ## Local wire protocol
 
 Each Unix socket connection carries one bounded UTF-8 JSON request line and
-one bounded UTF-8 JSON reply line. A request is an object with an `op` field.
+one bounded UTF-8 JSON reply line. After the reply, `run` and `connect` keep
+the connection open. A request is an object with an `op` field.
 The reply is `{"ok":true,"data":…}` on success or
 `{"ok":false,"error":"fixed_code"}` on failure. Error codes are
 `invalid_request`, `forbidden`, `not_found`, `conflict`, `unavailable`
@@ -75,7 +74,8 @@ and `expired`.
 | `grant` | `name`, `revision`, array `uids` | `{"name":string}` | Owner |
 | `domains` | `name`, `revision`, array `domains`, boolean `body` | `{"name":string}` | Owner |
 | `revoke` | `name`, `revision` | `{"name":string}` | Owner |
-| `env` | `name` | `{"value":string}` | Trusted key, permitted UID |
+| `run` | array `names` of 1 to 32 keys | `{"run":string,"ca":string,"keys":[{"name","marker","domains"}]}` | Trusted keys, permitted UID |
+| `connect` | `run`, `host` | `{}`, then a relayed TLS connection | UID that opened the run |
 
 "Owner" means owner authority as defined above: the `hub` wrapper with a session
 in passkey mode, the owner UID in legacy mode.
@@ -93,6 +93,7 @@ a disabled legacy record with that name.
 increments the revision under the same limits as other revision changes.
 `domains` replaces both destination fields under the same rules.
 `revoke` removes the key immediately for subsequent operations.
+`run` and `connect` are described under [marker proxy](#marker-proxy).
 
 Every audit entry contains numeric Unix seconds `at`, numeric `uid`, string
 `op`, `name` as a string or null, and boolean `ok`. The audit excludes values
@@ -104,33 +105,126 @@ do not rewrite the vault. The service keeps two logs of 1000 records each:
   authority. Callers cannot displace administrative records with either.
 
 Use log entries add `count`, a fixed `reason` code when `ok` is false, and
-`domain` when a valid host was involved. Consecutive entries that differ only
-in time become one with the latest time and the total `count`. The reply
+`domain` when a valid host was involved. The operation `use` is a value sent, or
+refused, by the marker proxy. The operation `run` is a refused attempt to open a
+run. Opening a run successfully uses no key and is not recorded. An entry joins an
+otherwise identical one from the last five minutes, which moves to the front with
+the latest time and the total `count`. The reply
 merges both logs by time. The order of entries from different logs within the
 same second is not significant. Entries written before these logs were split
 stay in the administrative log without the added fields, and historical
 `request` entries remain readable. The largest possible reply fits the wire
 limit.
 
+## Marker proxy
+
+`agent-secrets run` puts a marker in the variable that holds the real value in
+other environments. The service swaps the marker for the value inside an
+outgoing HTTPS or WSS request to an allowed host. A program needs no change if
+it reads the variable and respects the standard proxy and certificate variables.
+
+```text
+command -- CONNECT --> runner -- Unix socket --> service -- verified TLS --> allowed host
+                         |
+                         +------- untouched bytes ------------------------> any other host
+```
+
+### Runner and service
+
+The runner listens on an ephemeral port of `127.0.0.1` and accepts only CONNECT
+with the random token of its run. Every caller without the token gets the same 407
+reply. If the host is on the list of a key of the run and the port is 443, the
+runner relays the connection to the service with `connect`. It connects to all
+other hosts directly, with the network rights of its own account. A marker sent
+there is worthless.
+
+The service alone holds values, terminates TLS and connects to allowed hosts. It
+creates a certificate authority in memory at start. The key never leaves the
+process. The runner writes the system roots and the public certificate to a
+private temporary file for the child.
+
+### Run lifetime
+
+A run lasts as long as the connection that opened it. The kernel closes that
+connection when the runner ends, including after SIGKILL. The run ID and markers
+then stop working, and open relayed connections close. A marker is random and
+belongs to one key in one run. A foreign UID with a run ID gets `forbidden`.
+
+The hosts that the runner relays are fixed when the run opens. All permissions are
+checked again for each request, including later requests on one connection, and for
+each WebSocket message with a marker. A run therefore loses access at once when
+the owner removes a grant or host, or locks the vault. It needs a restart to reach
+a newly allowed host.
+
+### Requests
+
+- Both sides speak only HTTP/1.1. The upstream certificate must verify against the
+  system roots and the requested host. An allowed host can resolve to any address.
+- The CONNECT host is the destination. The service overwrites `Host` with it and
+  refuses an absolute target that names another host.
+- Markers are replaced in the request target, in header values and in decoded Basic
+  credentials. The target gets percent-encoded values. A value that is not a legal
+  header value is refused.
+- With the body permission, a body of at most 8 MiB is buffered and replaced. JSON
+  bodies get JSON-escaped values, form bodies percent-encoded ones, others the raw
+  value. This limit applies to every request to a host for which any key of the run
+  has the body permission.
+- Without the body permission, a body is streamed. A marker in it ends the upstream
+  request before it is complete.
+- Connection headers, `Range`, `If-Range`, trailers and offers of compression are
+  removed. The message framing is always written anew.
+
+A refusal is HTTP 403, 400, 405 or 413 with
+`{"error":"agent_secrets_refused","reason":string}`. The reason names the key and
+the cause. HTTP 502 and 503 with `agent_secrets_unavailable` mean that the host, its
+response, the vault or the capacity was the problem.
+
+### Responses
+
+Values of all keys of the run are replaced by their markers in header values and
+bodies. This covers the raw, percent-encoded and JSON-escaped forms and the Basic
+credentials of the request, also across chunks. Values sent with a request stay
+masked in its response after a rotation or revocation. Only text that could be the
+start of a match is held back, so event streams arrive without delay. A response
+with a content encoding is replaced by a 502, because it cannot be checked.
+`Content-Length` and the reason phrase are dropped.
+
+A host can still return a value in a form the service does not recognize, such as
+Base64, a hash or single parts of it. An allowed host is trusted with the value.
+
+### WebSocket
+
+Handshakes follow the request rules. Extensions are removed, so messages are never
+compressed. Messages are reassembled up to 16 MiB before they are checked. A marker
+in a client message needs the body permission. Values are JSON-escaped if the
+message is JSON. The service closes both sides with 1008 after a refusal or a vault
+lock, with 1009 for a message that is too large and with 1013 when it is busy.
+Other close codes, ping and pong pass through.
+
+### Limits
+
+The service allows 128 runs and 256 relayed connections, and half of each for one
+UID. They do not occupy the slots of ordinary operations. Request heads are limited
+to 64 KiB. All buffered bodies and messages together are limited to 128 MiB. A
+response may stay silent for 20 minutes. Each request that uses a key costs one
+durable vault write.
+
+Unsupported are HTTP/2, gRPC, plain HTTP and `ws://`, other protocols, wildcard
+hosts, ports other than 443 and APIs that sign requests with the key.
+
 ## Client boundaries
 
-The trusted CLI runner is the supported consumer of `env`. The service
-authorizes it by peer UID and key mode, so any process under an eligible UID
-with socket access can read a trusted value using the wire protocol.
-The runner inherits stdin and captures the child's stdout and stderr in
-separate pipes. Each byte stream has its own incremental matcher for all
-nonempty injected values. It retains only a possible match prefix between
-reads and replaces the union of overlapping matches with a marker that cannot
-form an injected value within the marker or across its edges.
-Bounded output queues keep backpressure local to each stream and output
-errors stop the command. After the child exits, each pipe has a cumulative read
-budget. Downstream writes can finish at the reader's pace. This filtering
-reduces accidental exact-value disclosure in captured output. The child
-receives the actual values and runs with the caller's authority.
+The CLI runner opens a run and starts the command. It holds markers, the run ID
+and a local proxy token, but never a value. Any process under an eligible UID
+with socket access can open a run itself and gains nothing beyond the same
+policy.
+
+The runner passes stdin, stdout and stderr to the child unchanged. A child that
+prints its environment prints markers.
 
 The authoritative MCP registry is `src/tools/mod.rs` and `schemas/tools.json`
 is its exported snapshot. MCP exposes `get_status` and `list_secrets`.
-Owner operations and trusted value retrieval are unavailable over MCP.
+Owner operations and runs are unavailable over MCP.
 `list_secrets` shows the allowed hosts and body permission of each trusted key.
 It shows only the number of hosts if the names exceed 96 bytes. The adapter renders bounded typed
 views with strict embedded MiniJinja under the

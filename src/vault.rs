@@ -20,6 +20,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::watch;
 use zeroize::{Zeroize, Zeroizing};
 
 const DATA: &str = "vault.bin";
@@ -28,6 +29,8 @@ const FORMAT: &[u8] = b"agent-secrets/v1";
 const MAX_REVISION: u64 = (1 << 53) - 1;
 /// Bounds the administrative and the use log separately.
 const MAX_AUDIT: usize = 1000;
+/// Seconds within which identical use records become one.
+const COLLAPSE: u64 = 300;
 const MAX_DOMAINS: usize = 32;
 const MAX_ENTRIES_BYTES: usize = 8 * 1024 * 1024;
 // Separate space for both bounded logs, the envelope, nonce and authentication tag.
@@ -83,7 +86,7 @@ fn grants(req: &Value) -> Result<Vec<u32>, &'static str> {
 
 /// Accept an exact lowercase DNS name with at least one dot. A final label that
 /// starts with a letter excludes every numeric spelling of an IPv4 address.
-fn valid_domain(domain: &str) -> bool {
+pub(crate) fn valid_domain(domain: &str) -> bool {
     domain.len() <= 253
         && domain
             .rsplit_once('.')
@@ -225,6 +228,20 @@ struct Audit {
 }
 
 impl Audit {
+    /// The outcome for one key of a request that went through the proxy.
+    fn proxied(at: u64, uid: u32, name: &str, domain: &str, reason: Option<&str>) -> Self {
+        Self {
+            at,
+            uid,
+            op: "use".to_owned(),
+            name: Some(name.to_owned()),
+            ok: reason.is_none(),
+            domain: Some(domain.to_owned()),
+            reason: reason.map(str::to_owned),
+            count: None,
+        }
+    }
+
     /// Everything except the time and count, which a repeated use updates.
     fn identity(&self) -> impl PartialEq {
         (
@@ -236,6 +253,15 @@ impl Audit {
             &self.reason,
         )
     }
+}
+
+/// The current state of one key of an open run, for use inside the process only.
+pub(crate) struct RunKey {
+    /// The stored value of a trusted key, whether or not the peer may still use it.
+    pub(crate) value: Option<Zeroizing<String>>,
+    /// Empty if the peer may not use the key now.
+    pub(crate) domains: Vec<String>,
+    pub(crate) body: bool,
 }
 
 /// The recorded reason one key stopped an outgoing request.
@@ -289,17 +315,20 @@ impl State {
     }
 
     /// Record a use or a refused call in its own log, so that no peer can displace
-    /// administration. Consecutive identical records become one with a count.
+    /// administration. An identical record from the last minutes moves to the front
+    /// and counts the repetition, so that alternating keys cannot flush the log.
     fn record_use(&mut self, mut event: Audit) {
         self.sanitize(&mut event);
-        if let Some(last) = self.uses.front_mut()
-            && last.identity() == event.identity()
-        {
-            last.at = event.at;
-            last.count = last.count.map(|n| n.saturating_add(1));
-            return;
-        }
-        event.count = Some(1);
+        let repeated = self
+            .uses
+            .iter()
+            .take_while(|last| event.at.saturating_sub(last.at) <= COLLAPSE)
+            .position(|last| last.identity() == event.identity());
+        let count = repeated
+            .and_then(|index| self.uses.remove(index))
+            .and_then(|last| last.count)
+            .unwrap_or(0);
+        event.count = Some(count.saturating_add(1));
         self.uses.push_front(event);
         self.uses.truncate(MAX_AUDIT);
     }
@@ -551,6 +580,7 @@ pub(crate) struct Vault {
     lock: Option<File>,
     mode: Mode,
     pairing: Option<Pairing>,
+    locks: watch::Sender<()>,
 }
 
 impl Vault {
@@ -564,6 +594,7 @@ impl Vault {
             lock: None,
             mode: Mode::Uninitialized,
             pairing: None,
+            locks: watch::Sender::new(()),
         };
         match fs::statat(&vault.dir, DATA, AtFlags::SYMLINK_NOFOLLOW) {
             Err(rustix::io::Errno::NOENT) => {
@@ -714,7 +745,6 @@ impl Vault {
     ) -> Result<Value, &'static str> {
         let fields = match op {
             "list" | "audit" => 1,
-            "env" => 2,
             "revoke" => 3,
             "rotate" | "grant" => 4,
             "domains" => 5,
@@ -744,9 +774,6 @@ impl Vault {
                         .map(Metadata::listed)
                         .collect(),
                 )),
-                "env" => state
-                    .access(uid, owner, name, at)
-                    .map(|entry| json!({"value": entry.value})),
                 _ if !owner => Err(FORBIDDEN),
                 "audit" => state.audit_rows(),
                 _ => state.mutate(op, name, req),
@@ -762,7 +789,7 @@ impl Vault {
             state = self.load()?;
             result = Err(UNAVAILABLE);
         }
-        let hidden = matches!(result, Err(INVALID)) || (!owner && op != "env");
+        let hidden = matches!(result, Err(INVALID)) || !owner;
         let mut event = Audit {
             at,
             uid,
@@ -771,7 +798,7 @@ impl Vault {
             ok: result.is_ok(),
             ..Audit::default()
         };
-        if owner && op != "env" {
+        if owner {
             state.record_admin(event);
         } else {
             event.reason = result.as_ref().err().map(|&code| code.to_owned());
@@ -782,25 +809,23 @@ impl Vault {
     }
 
     /// Decide one outgoing request to `domain` as a whole. Each key is a name and
-    /// whether its value goes into the body. Values are returned in the same order,
-    /// and only after every use is durable. One refused key releases nothing, and
-    /// only that refusal is recorded. An outer error, as for a locked vault or a
-    /// failed write, means there is no decision and nothing may be sent.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "The marker proxy will be the only caller")
-    )]
-    pub(crate) fn release(
+    /// whether its value goes into the body. `build` receives the values in the same
+    /// order and can still refuse, for example because a value does not fit. Its
+    /// result is returned only after every use is durable. One refusal releases
+    /// nothing, and only that refusal is recorded. An outer error, as for a locked
+    /// vault or a failed write, means there is no decision and nothing may be sent.
+    pub(crate) fn release<T>(
         &mut self,
         uid: u32,
         owner: bool,
         domain: &str,
         keys: &[(&str, bool)],
-    ) -> Result<Result<Vec<Zeroizing<String>>, Refusal>, &'static str> {
+        build: impl FnOnce(Vec<Zeroizing<String>>) -> Result<T, Refusal>,
+    ) -> Result<Result<T, Refusal>, &'static str> {
         let owner = self.raw_owner(owner);
         let mut state = self.load()?;
         let at = now()?;
-        let decision: Result<Vec<_>, _> = keys
+        let values: Result<Vec<_>, _> = keys
             .iter()
             .map(|&(name, in_body)| {
                 state
@@ -820,26 +845,101 @@ impl Vault {
                     })
             })
             .collect();
-        let event = |name: &str, reason: Option<&str>| Audit {
-            at,
-            uid,
-            op: "use".to_owned(),
-            name: Some(name.to_owned()),
-            ok: reason.is_none(),
-            domain: Some(domain.to_owned()),
-            reason: reason.map(str::to_owned),
-            count: None,
-        };
+        let decision = values.and_then(build);
         match &decision {
             Ok(_) => {
                 for (name, _) in keys {
-                    state.record_use(event(name, None));
+                    state.record_use(Audit::proxied(at, uid, name, domain, None));
                 }
             }
-            Err(refusal) => state.record_use(event(&refusal.name, Some(refusal.reason))),
+            Err(Refusal { name, reason }) => {
+                state.record_use(Audit::proxied(at, uid, name, domain, Some(reason)));
+            }
         }
         self.save(&state)?;
         Ok(decision)
+    }
+
+    /// Record a refusal that the proxy decided itself, after a request had started.
+    pub(crate) fn refuse(
+        &mut self,
+        uid: u32,
+        domain: &str,
+        refusal: &Refusal,
+    ) -> Result<(), &'static str> {
+        let mut state = self.load()?;
+        let Refusal { name, reason } = refusal;
+        state.record_use(Audit::proxied(now()?, uid, name, domain, Some(reason)));
+        self.save(&state)
+    }
+
+    /// Check grant and expiry of every key of a new run and return their domains in
+    /// order. Opening a run releases no value, so only a refusal is recorded.
+    pub(crate) fn admit(
+        &mut self,
+        uid: u32,
+        owner: bool,
+        names: &[String],
+    ) -> Result<Vec<Vec<String>>, &'static str> {
+        let owner = self.raw_owner(owner);
+        let mut state = self.load()?;
+        let at = now()?;
+        let mut domains = Vec::with_capacity(names.len());
+        for name in names {
+            match state.access(uid, owner, name, at) {
+                Ok(entry) => domains.push(entry.metadata.domains.clone()),
+                Err(reason) => {
+                    state.record_use(Audit {
+                        at,
+                        uid,
+                        op: "run".to_owned(),
+                        name: Some(name.clone()),
+                        reason: Some(reason.to_owned()),
+                        ..Audit::default()
+                    });
+                    self.save(&state)?;
+                    return Err(reason);
+                }
+            }
+        }
+        Ok(domains)
+    }
+
+    /// Read the keys of a run for masking and routing. This is not a use: the values
+    /// serve only to recognize them in a response and must never leave the process.
+    pub(crate) fn inspect(
+        &self,
+        uid: u32,
+        owner: bool,
+        names: &[String],
+    ) -> Result<Vec<RunKey>, &'static str> {
+        let owner = self.raw_owner(owner);
+        let state = self.load()?;
+        let at = now()?;
+        Ok(names
+            .iter()
+            .map(|name| {
+                let usable = state.access(uid, owner, name, at).ok();
+                RunKey {
+                    value: state
+                        .entries
+                        .iter()
+                        .find(|e| {
+                            e.metadata.name == *name && e.metadata.mode == SecretMode::Trusted
+                        })
+                        .map(|e| Zeroizing::new(e.value.clone())),
+                    domains: usable
+                        .map(|e| e.metadata.domains.clone())
+                        .unwrap_or_default(),
+                    body: usable.is_some_and(|e| e.metadata.body),
+                }
+            })
+            .collect())
+    }
+
+    /// Notifies whenever the vault locks.
+    pub(crate) fn locks(&self) -> watch::Receiver<()> {
+        self.locks.subscribe()
     }
 }
 
@@ -883,6 +983,14 @@ mod tests {
             "method":null, "uids":[42], "expires_at":null, "value":"fixture-canary",
             "domains":[], "body":false
         })
+    }
+
+    /// Read a value the way a run does: admission first, then the internal lookup.
+    fn read(vault: &mut Vault, uid: u32, owner: bool, name: &str) -> Result<String, &'static str> {
+        let names = [name.to_owned()];
+        vault.admit(uid, owner, &names)?;
+        let value = vault.inspect(uid, owner, &names)?.remove(0).value;
+        Ok(value.map(|v| v.to_string()).unwrap_or_default())
     }
 
     /// Wrap an owner request in the session returned by activation or unlock.
@@ -952,14 +1060,18 @@ mod tests {
                 "domains":["api.example.com"],"body":false});
             let keys = [("SERVICE_TOKEN", false)];
             assert_eq!(
-                vault.release(42, false, "api.example.com", &keys).unwrap(),
+                vault
+                    .release(42, false, "api.example.com", &keys, Ok)
+                    .unwrap(),
                 Err(Refusal {
                     name: "SERVICE_TOKEN".into(),
                     reason: "domain_not_allowed"
                 })
             );
             vault.apply(1, true, &hub(&session, allow)).unwrap();
-            let values = vault.release(42, false, "api.example.com", &keys).unwrap();
+            let values = vault
+                .release(42, false, "api.example.com", &keys, Ok)
+                .unwrap();
             assert_eq!(*values.unwrap()[0], "fixture-canary");
             let audit = vault
                 .apply(1, true, &hub(&session, json!({"op":"audit"})))
@@ -994,7 +1106,7 @@ mod tests {
         let agent_key = [("AGENT", false)];
         assert!(
             vault
-                .release(1, true, "api.example.com", &agent_key)
+                .release(1, true, "api.example.com", &agent_key, Ok)
                 .unwrap()
                 .is_ok()
         );
@@ -1022,12 +1134,11 @@ mod tests {
             (count(rows.clone()), &rows[0]["name"]),
             (1, &json!("OWNER"))
         );
-        let env = |name: &str| json!({"op":"env","name":name});
-        assert_eq!(vault.apply(1, true, &env("AGENT")), Err(FORBIDDEN));
-        assert_eq!(vault.apply(1, true, &env("ABSENT")), Err(FORBIDDEN));
-        assert!(vault.apply(1, true, &env("OWNER")).is_ok());
+        assert_eq!(read(&mut vault, 1, true, "AGENT"), Err(FORBIDDEN));
+        assert_eq!(read(&mut vault, 1, true, "ABSENT"), Err(FORBIDDEN));
+        assert!(read(&mut vault, 1, true, "OWNER").is_ok());
         let refused = vault
-            .release(1, true, "api.example.com", &agent_key)
+            .release(1, true, "api.example.com", &agent_key, Ok)
             .unwrap();
         assert_eq!(refused.unwrap_err().reason, FORBIDDEN);
 
@@ -1051,7 +1162,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(vault.apply(1, true, &list), Err(UNAVAILABLE));
-        let locked = vault.release(1, true, "api.example.com", &[("OWNER", false)]);
+        let locked = vault.release(1, true, "api.example.com", &[("OWNER", false)], Ok);
         assert_eq!(locked, Err(UNAVAILABLE));
     }
 
@@ -1204,7 +1315,10 @@ mod tests {
                 "body_not_allowed",
             ),
         ] {
-            let refusal = vault.release(42, false, domain, keys).unwrap().unwrap_err();
+            let refusal = vault
+                .release(42, false, domain, keys, Ok)
+                .unwrap()
+                .unwrap_err();
             assert_eq!((refusal.name.as_str(), refusal.reason), (name, reason));
             let mut expected = json!({"uid":42,"op":"use","name":name,"ok":false,
                 "domain":domain,"reason":reason,"count":1});
@@ -1220,7 +1334,7 @@ mod tests {
 
         let both = [("SECOND", true), ("FIRST", false)];
         let values = vault
-            .release(42, false, "b.example", &both)
+            .release(42, false, "b.example", &both, Ok)
             .unwrap()
             .unwrap();
         assert_eq!(*values[0], "second-canary");
@@ -1236,12 +1350,54 @@ mod tests {
         let edit = json!({"op":"domains","name":"FIRST","revision":1,
             "domains":["a.example"],"body":false});
         vault.apply(1, true, &edit).unwrap();
-        let refusal = vault.release(42, false, "b.example", &both).unwrap();
+        let refusal = vault.release(42, false, "b.example", &both, Ok).unwrap();
         assert_eq!(refusal.unwrap_err().reason, "domain_not_allowed");
         let revoke = json!({"op":"revoke","name":"SECOND","revision":2});
         vault.apply(1, true, &revoke).unwrap();
-        let refusal = vault.release(42, false, "a.example", &both).unwrap();
+        let refusal = vault.release(42, false, "a.example", &both, Ok).unwrap();
         assert_eq!(refusal.unwrap_err().reason, "forbidden");
+    }
+
+    /// A key the peer lost stays available for masking but opens no destination.
+    /// Reading it leaves no record, and a lock ends access and notifies the proxy.
+    #[test]
+    fn inspection_is_separate_from_use() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
+        let mut req = put();
+        req["domains"] = json!(["a.example"]);
+        req["body"] = json!(true);
+        vault.apply(1, true, &req).unwrap();
+        let names = ["SERVICE_TOKEN".to_owned(), "ABSENT".to_owned()];
+        assert_eq!(
+            vault.admit(42, false, &names[..1]).unwrap(),
+            [["a.example"]]
+        );
+        let before = disk::read(dir.path().join(DATA)).unwrap();
+        let keys = vault.inspect(42, false, &names).unwrap();
+        assert_eq!(keys[0].value.as_ref().unwrap().as_str(), "fixture-canary");
+        assert_eq!(keys[0].domains, ["a.example"]);
+        assert!(keys[0].body && keys[1].value.is_none() && keys[1].domains.is_empty());
+        let keys = vault.inspect(43, false, &names).unwrap();
+        assert!(keys[0].value.is_some() && keys[0].domains.is_empty() && !keys[0].body);
+        assert_eq!(disk::read(dir.path().join(DATA)).unwrap(), before);
+
+        let refusal = Refusal {
+            name: "SERVICE_TOKEN".into(),
+            reason: "body_not_allowed",
+        };
+        vault.refuse(42, "a.example", &refusal).unwrap();
+        let newest = &vault.load().unwrap().uses[0];
+        assert_eq!(newest.reason.as_deref(), Some("body_not_allowed"));
+
+        let session = vault.apply(1, true, &activate()).unwrap();
+        let locks = vault.locks();
+        assert!(!locks.has_changed().unwrap());
+        let lock = json!({"op":"vault_lock","session":session["session"]});
+        vault.apply(1, true, &lock).unwrap();
+        assert!(locks.has_changed().unwrap());
+        assert_eq!(vault.inspect(42, false, &names).err(), Some(UNAVAILABLE));
+        assert_eq!(vault.admit(42, false, &names), Err(UNAVAILABLE));
     }
 
     /// A value is never released if its record cannot be written.
@@ -1257,14 +1413,14 @@ mod tests {
         disk::rename(&marker, &moved).unwrap();
         let keys = [("SERVICE_TOKEN", false)];
         assert_eq!(
-            vault.release(42, false, "a.example", &keys),
+            vault.release(42, false, "a.example", &keys, Ok),
             Err(UNAVAILABLE)
         );
         assert!(vault.load().unwrap().uses.is_empty());
         disk::rename(&moved, &marker).unwrap();
         assert!(
             vault
-                .release(42, false, "a.example", &keys)
+                .release(42, false, "a.example", &keys, Ok)
                 .unwrap()
                 .is_ok()
         );
@@ -1276,17 +1432,17 @@ mod tests {
         let (dir, key) = fixture();
         let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         let list = json!({"op":"list"});
-        let env = json!({"op":"env", "name":"SERVICE_TOKEN"});
+        let token = "SERVICE_TOKEN";
         assert_eq!(vault.apply(42, false, &put()), Err(FORBIDDEN));
         assert_eq!(
             vault.apply(1, true, &put()).unwrap(),
             json!({"name":"SERVICE_TOKEN"})
         );
         assert_eq!(vault.apply(1, true, &put()), Err("conflict"));
-        assert_eq!(vault.apply(43, false, &env), Err(FORBIDDEN));
-        let unknown = json!({"op":"env", "name":"UNKNOWN"});
-        assert_eq!(vault.apply(43, false, &unknown), Err(FORBIDDEN));
-        assert_eq!(vault.apply(1, true, &unknown), Err("not_found"));
+        assert_eq!(read(&mut vault, 43, false, token), Err(FORBIDDEN));
+        let unknown = "UNKNOWN";
+        assert_eq!(read(&mut vault, 43, false, unknown), Err(FORBIDDEN));
+        assert_eq!(read(&mut vault, 1, true, unknown), Err("not_found"));
         let mut expected = put();
         let fields = expected.as_object_mut().unwrap();
         fields.remove("op");
@@ -1301,13 +1457,10 @@ mod tests {
         vault.apply(1, true, &expired).unwrap();
         for (uid, owner) in [(1, true), (42, false)] {
             assert_eq!(
-                vault.apply(uid, owner, &env).unwrap(),
-                json!({"value":"fixture-canary"})
+                read(&mut vault, uid, owner, token).unwrap(),
+                "fixture-canary"
             );
-            assert_eq!(
-                vault.apply(uid, owner, &json!({"op":"env","name":"OLD"})),
-                Err("expired")
-            );
+            assert_eq!(read(&mut vault, uid, owner, "OLD"), Err("expired"));
         }
         assert_eq!(vault.apply(42, false, &list).unwrap(), json!([expected]));
         assert_eq!(
@@ -1348,8 +1501,8 @@ mod tests {
         drop(vault);
 
         let list = json!({"op":"list"});
-        let old = json!({"op":"env","name":"OLD"});
-        let live = json!({"op":"env","name":"LIVE"});
+        let old = "OLD";
+        let live = "LIVE";
         let revoke = json!({"op":"revoke","name":"OLD","revision":1});
         let mut create = put();
         create["name"] = json!("OLD");
@@ -1363,12 +1516,9 @@ mod tests {
         assert_eq!(rows[0], disabled);
         assert!(!rows.to_string().contains("canary"));
         assert_eq!(vault.apply(42, false, &list).unwrap(), json!([rows[1]]));
-        assert_eq!(
-            vault.apply(42, false, &live).unwrap(),
-            json!({"value":"live-canary"})
-        );
+        assert_eq!(read(&mut vault, 42, false, live).unwrap(), "live-canary");
         for (uid, owner) in [(42, false), (1, true)] {
-            assert_eq!(vault.apply(uid, owner, &old), Err(FORBIDDEN));
+            assert_eq!(read(&mut vault, uid, owner, old), Err(FORBIDDEN));
             let retired = json!({"op":"request","name":"OLD","body":null});
             assert_eq!(vault.apply(uid, owner, &retired), Err(INVALID));
         }
@@ -1394,7 +1544,7 @@ mod tests {
             serde_json::to_value(&vault.load().unwrap().entries[0]).unwrap(),
             legacy
         );
-        assert_eq!(vault.apply(42, false, &old), Err(FORBIDDEN));
+        assert_eq!(read(&mut vault, 42, false, old), Err(FORBIDDEN));
         vault.apply(1, true, &hub(&session, revoke)).unwrap();
         drop(vault);
 
@@ -1404,11 +1554,8 @@ mod tests {
             vault.apply(1, true, &hub(&session, list)).unwrap(),
             json!([rows[1]])
         );
-        assert_eq!(vault.apply(1, true, &old), Err(FORBIDDEN));
-        assert_eq!(
-            vault.apply(42, false, &live).unwrap(),
-            json!({"value":"live-canary"})
-        );
+        assert_eq!(read(&mut vault, 1, true, old), Err(FORBIDDEN));
+        assert_eq!(read(&mut vault, 42, false, live).unwrap(), "live-canary");
         let audit = vault
             .apply(1, true, &hub(&session, json!({"op":"audit"})))
             .unwrap();
@@ -1430,17 +1577,11 @@ mod tests {
         let mut create = put();
         create["value"] = json!(" café ");
         vault.apply(1, true, &create).unwrap();
-        let env = json!({"op":"env", "name":"SERVICE_TOKEN"});
-        assert_eq!(
-            vault.apply(42, false, &env).unwrap(),
-            json!({"value":" café "})
-        );
+        let token = "SERVICE_TOKEN";
+        assert_eq!(read(&mut vault, 42, false, token).unwrap(), " café ");
         let rotate = json!({"op":"rotate","name":"SERVICE_TOKEN","revision":1,"value":" café 2 "});
         vault.apply(1, true, &rotate).unwrap();
-        assert_eq!(
-            vault.apply(42, false, &env).unwrap(),
-            json!({"value":" café 2 "})
-        );
+        assert_eq!(read(&mut vault, 42, false, token).unwrap(), " café 2 ");
     }
 
     /// Replacing grants preserves the value. Recreate never revives
@@ -1458,18 +1599,15 @@ mod tests {
             assert_eq!(vault.apply(42, false, request), Err(FORBIDDEN));
         }
         assert_eq!(vault.apply(1, true, &grant).unwrap(), json!({"name":name}));
-        let env = json!({"op":"env","name":name});
-        assert_eq!(vault.apply(42, false, &env), Err(FORBIDDEN));
+        let token = name;
+        assert_eq!(read(&mut vault, 42, false, token), Err(FORBIDDEN));
         assert_eq!(
-            vault.apply(43, false, &env).unwrap(),
-            json!({"value":"fixture-canary"})
+            read(&mut vault, 43, false, token).unwrap(),
+            "fixture-canary"
         );
         assert_eq!(vault.apply(1, true, &grant), Err("conflict"));
         vault.apply(1, true, &rotate).unwrap();
-        assert_eq!(
-            vault.apply(43, false, &env).unwrap(),
-            json!({"value":"new-canary"})
-        );
+        assert_eq!(read(&mut vault, 43, false, token).unwrap(), "new-canary");
         vault
             .apply(
                 1,
@@ -1477,10 +1615,10 @@ mod tests {
                 &json!({"op":"grant","name":name,"revision":3,"uids":[]}),
             )
             .unwrap();
-        assert_eq!(vault.apply(43, false, &env), Err(FORBIDDEN));
-        assert!(vault.apply(1, true, &env).is_ok());
+        assert_eq!(read(&mut vault, 43, false, token), Err(FORBIDDEN));
+        assert!(read(&mut vault, 1, true, token).is_ok());
         vault.apply(1, true, &revoke).unwrap();
-        assert_eq!(vault.apply(1, true, &env), Err("not_found"));
+        assert_eq!(read(&mut vault, 1, true, token), Err("not_found"));
         drop(vault);
         let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         vault.apply(1, true, &put()).unwrap();
@@ -1548,7 +1686,7 @@ mod tests {
             json!({"op":"grant","name":"SERVICE_TOKEN","revision":1,"uids":[],"mode":"trusted"}),
             json!({"op":"rotate","name":"SERVICE_TOKEN","revision":1,"value":"\n"}),
             json!({"op":"rotate","name":"SERVICE_TOKEN","revision":"1","value":"fixture-canary"}),
-            json!({"op":"env","name":"SERVICE_TOKEN","uid":42}),
+            json!({"op":"env","name":"SERVICE_TOKEN"}),
         ] {
             assert_eq!(vault.apply(1, true, &bad), Err(INVALID));
         }
@@ -1608,11 +1746,7 @@ mod tests {
         // Refused administration by another peer goes to the log peers can fill.
         let revoke = json!({"op":"revoke","name":"SERVICE_TOKEN","revision":1});
         for name in ["SERVICE_TOKEN", "invalid-canary"] {
-            assert!(
-                vault
-                    .apply(43, false, &json!({"op":"env","name":name}))
-                    .is_err()
-            );
+            assert!(read(&mut vault, 43, false, name).is_err());
         }
         for _ in 0..2 {
             assert_eq!(vault.apply(42, false, &revoke), Err(FORBIDDEN));
@@ -1635,7 +1769,7 @@ mod tests {
         assert!(rows[1]["name"].is_null());
         assert_eq!(
             rows[2],
-            json!({"at":rows[2]["at"],"uid":43,"op":"env","name":"SERVICE_TOKEN","ok":false,
+            json!({"at":rows[2]["at"],"uid":43,"op":"run","name":"SERVICE_TOKEN","ok":false,
                 "reason":"forbidden","count":1})
         );
         assert_eq!(
@@ -1645,50 +1779,40 @@ mod tests {
         assert!(!audit.to_string().contains("canary"));
     }
 
-    /// Only neighbours with the same peer, key, host and outcome share a record.
+    /// Identical records within five minutes share one entry at the front, so that
+    /// alternating keys cannot flush the log. Later or different ones stay apart.
     #[test]
     fn repeated_use_collapses_into_a_count() {
-        let (dir, key) = fixture();
-        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
-        let mut req = put();
-        req["domains"] = json!(["a.example", "b.example"]);
-        vault.apply(1, true, &req).unwrap();
-        for domain in [
-            "a.example",
-            "a.example",
-            "a.example",
-            "b.example",
-            "a.example",
-        ] {
-            let keys = [("SERVICE_TOKEN", false)];
-            assert!(vault.release(42, false, domain, &keys).unwrap().is_ok());
+        let mut state = State::default();
+        let mut used = |at: u64, uid: u32, domain: &str| {
+            let mut event = Audit::proxied(at, uid, "KEY", domain, None);
+            event.name = None;
+            state.record_use(event);
+            state
+                .uses
+                .iter()
+                .map(|e| (e.at, e.uid, e.domain.clone().unwrap(), e.count.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = ("a.example".to_owned(), "b.example".to_owned());
+        for at in 1000..1100 {
+            used(at, 42, &a);
+            used(at, 42, &b);
         }
-        let mut state = vault.load().unwrap();
-        let counts: Vec<_> = state
-            .uses
-            .iter()
-            .map(|e| (e.domain.as_deref(), e.count))
-            .collect();
         assert_eq!(
-            counts,
+            used(1399, 42, &a),
+            [(1399, 42, a.clone(), 101), (1099, 42, b.clone(), 100)]
+        );
+        used(1400, 43, &a);
+        assert_eq!(
+            used(1400, 42, &b),
             [
-                (Some("a.example"), Some(1)),
-                (Some("b.example"), Some(1)),
-                (Some("a.example"), Some(3))
+                (1400, 42, b.clone(), 1),
+                (1400, 43, a.clone(), 1),
+                (1399, 42, a, 101),
+                (1099, 42, b, 100)
             ]
         );
-        let latest = Audit {
-            at: u64::MAX,
-            uid: 42,
-            op: "use".into(),
-            name: Some("SERVICE_TOKEN".into()),
-            ok: true,
-            domain: Some("a.example".into()),
-            ..Audit::default()
-        };
-        state.record_use(latest);
-        assert_eq!((state.uses[0].at, state.uses[0].count), (u64::MAX, Some(2)));
-        assert_eq!(state.uses.len(), 3);
     }
 
     /// The largest possible logs fit both one wire reply and their reserved storage.
@@ -1757,7 +1881,7 @@ mod tests {
         bytes[aead::NONCE_LEN] ^= 1;
         disk::write(&path, &bytes).unwrap();
         assert_eq!(
-            vault.apply(42, false, &json!({"op":"env","name":"SERVICE_TOKEN"})),
+            read(&mut vault, 42, false, "SERVICE_TOKEN"),
             Err(UNAVAILABLE)
         );
         assert_eq!(vault.apply(1, true, &put()), Err(UNAVAILABLE));
@@ -1920,19 +2044,19 @@ mod tests {
         assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
         hub["session"] = first["session"].clone();
         assert_eq!(vault.apply(1, true, &hub).unwrap()[0]["uids"], json!([42]));
-        let env = json!({"op":"env","name":"SERVICE_TOKEN"});
+        let token = "SERVICE_TOKEN";
         assert_eq!(
-            vault.apply(42, false, &env).unwrap(),
-            json!({"value":"fixture-canary"})
+            read(&mut vault, 42, false, token).unwrap(),
+            "fixture-canary"
         );
-        assert_eq!(vault.apply(43, false, &env), Err(FORBIDDEN));
+        assert_eq!(read(&mut vault, 43, false, token), Err(FORBIDDEN));
         let unlock = json!({"op":"vault_unlock","key":"03".repeat(32)});
         let second = vault.apply(1, true, &unlock).unwrap();
         let lock = json!({"op":"vault_lock","session":second["session"]});
         assert_eq!(vault.apply(42, false, &lock), Err(FORBIDDEN));
         vault.apply(1, true, &lock).unwrap();
         assert!(Vault::open(dir.path(), Some(&master)).is_err());
-        assert_eq!(vault.apply(42, false, &env), Err(UNAVAILABLE));
+        assert_eq!(read(&mut vault, 42, false, token), Err(UNAVAILABLE));
         assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
         vault.apply(1, true, &unlock).unwrap();
         assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));

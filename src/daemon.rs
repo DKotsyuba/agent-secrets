@@ -28,18 +28,24 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::vault::{Vault, destinations, hub_request, trusted_put, valid_code, valid_hex};
+use crate::{
+    proxy::Proxy,
+    vault::{Vault, destinations, hub_request, trusted_put, valid_code, valid_domain, valid_hex},
+};
 
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REVISION: u64 = (1 << 53) - 1;
+/// Keys of one run.
+const MAX_NAMES: usize = 32;
 
-type Code = &'static str;
-type SharedVault = Arc<Mutex<Vault>>;
+pub(crate) type Code = &'static str;
+pub(crate) type SharedVault = Arc<Mutex<Vault>>;
 
 /// Pin the private state before publishing the socket. Only legacy vaults
 /// require a key file. Limit the number of simultaneous clients in all modes.
+/// Open runs and proxied connections give up their slot and have their own bounds.
 pub(crate) async fn serve(
     socket: &Path,
     state_dir: &Path,
@@ -61,6 +67,7 @@ pub(crate) async fn serve(
         return Err("unavailable");
     }
     let vault = Arc::new(Mutex::new(Vault::open(&state_dir, key_file)?));
+    let proxy = Proxy::start(Arc::clone(&vault))?;
     let listener = bind_socket(&socket_dir, &socket, service_uid).await?;
 
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -71,10 +78,8 @@ pub(crate) async fn serve(
             .map_err(|_| "unavailable")?;
         let (stream, _) = listener.accept().await.map_err(|_| "unavailable")?;
         let vault = Arc::clone(&vault);
-        tokio::spawn(async move {
-            handle_connection(stream, vault, owner_uid).await;
-            drop(permit);
-        });
+        let proxy = Arc::clone(&proxy);
+        tokio::spawn(handle_connection(stream, vault, proxy, owner_uid, permit));
     }
 }
 
@@ -147,17 +152,44 @@ async fn bind_socket(dir: &Path, socket: &Path, service_uid: u32) -> Result<Unix
     Ok(listener)
 }
 
-/// Handles one connection using only the kernel peer UID for attribution.
-async fn handle_connection(mut stream: UnixStream, vault: SharedVault, owner_uid: u32) {
+/// Handles one connection using only the kernel peer UID for attribution. Runs and
+/// relayed connections continue in the proxy and release the ordinary slot first.
+pub(crate) async fn handle_connection(
+    mut stream: UnixStream,
+    vault: SharedVault,
+    proxy: Arc<Proxy>,
+    owner_uid: u32,
+    permit: impl Send,
+) {
     let reply = match stream.peer_cred() {
-        Ok(cred) => match timeout(IO_TIMEOUT, read_request(&mut stream)).await {
-            Ok(Ok(req)) => dispatch(vault, cred.uid(), cred.uid() == owner_uid, req).await,
-            Ok(Err(code)) => error_reply(code),
-            Err(_) => error_reply("invalid_request"),
-        },
+        Ok(cred) => {
+            let (uid, owner) = (cred.uid(), cred.uid() == owner_uid);
+            match timeout(IO_TIMEOUT, read_request(&mut stream)).await {
+                Ok(Ok(req)) if req["op"] == "run" => {
+                    drop(permit);
+                    return proxy.run(stream, uid, owner, &req).await;
+                }
+                Ok(Ok(req)) if req["op"] == "connect" => {
+                    drop(permit);
+                    return proxy.relay(stream, uid, &req).await;
+                }
+                Ok(Ok(req)) => dispatch(vault, uid, owner, req).await,
+                Ok(Err(code)) => error_reply(code),
+                Err(_) => error_reply("invalid_request"),
+            }
+        }
         Err(_) => error_reply("unavailable"),
     };
     let _ = timeout(IO_TIMEOUT, stream.write_all(&reply)).await;
+}
+
+/// Send one bounded reply on a connection that continues in the proxy.
+pub(crate) async fn reply(stream: &mut UnixStream, result: Result<&Value, Code>) -> io::Result<()> {
+    let reply = match result {
+        Ok(data) => success_reply(data).unwrap_or_else(|| error_reply("unavailable")),
+        Err(code) => error_reply(code),
+    };
+    timeout(IO_TIMEOUT, stream.write_all(&reply)).await?
 }
 
 /// Read a bounded frame directly into wipeable storage. Include the newline
@@ -265,7 +297,8 @@ fn validate_request(req: &Value) -> Result<(), Code> {
         Some("vault_add") => &["session", "id", "key"],
         Some("vault_remove") => &["session", "id"],
         Some("vault_recovery") => &["session", "recovery"],
-        Some("env") => &["name"],
+        Some("run") => &["names"],
+        Some("connect") => &["run", "host"],
         Some("rotate") => &["name", "revision", "value"],
         Some("grant") => &["name", "revision", "uids"],
         Some("domains") => &["name", "revision", "domains", "body"],
@@ -324,6 +357,15 @@ fn validate_request(req: &Value) -> Result<(), Code> {
     if fields.contains_key("uids") && !valid_uids(&req["uids"]) {
         return Err("invalid_request");
     }
+    if fields.contains_key("names") && !valid_names(&req["names"]) {
+        return Err("invalid_request");
+    }
+    if req["op"] == "connect"
+        && !(req["run"].as_str().is_some_and(valid_hex)
+            && req["host"].as_str().is_some_and(valid_domain))
+    {
+        return Err("invalid_request");
+    }
     if fields.contains_key("domains") {
         destinations(req)?;
     }
@@ -339,6 +381,16 @@ fn valid_name(name: &str) -> bool {
     name.len() <= 64
         && bytes.next().is_some_and(|byte| byte.is_ascii_uppercase())
         && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// Accepts a bounded list of distinct key names.
+fn valid_names(value: &Value) -> bool {
+    value.as_array().is_some_and(|names| {
+        (1..=MAX_NAMES).contains(&names.len())
+            && names.iter().enumerate().all(|(i, name)| {
+                name.as_str().is_some_and(valid_name) && !names[..i].contains(name)
+            })
+    })
 }
 
 /// Accepts at most 64 Linux UIDs represented as unsigned JSON integers.
@@ -375,7 +427,7 @@ fn validate_put(req: &Value) -> Result<(), Code> {
 }
 
 /// Runs one local vault transaction on the blocking pool with the vault mutex held.
-async fn with_vault<T: Send + 'static>(
+pub(crate) async fn with_vault<T: Send + 'static>(
     vault: SharedVault,
     operation: impl FnOnce(&mut Vault) -> Result<T, Code> + Send + 'static,
 ) -> Result<T, Code> {
@@ -456,7 +508,12 @@ mod tests {
         for input in [
             &b"{\"op\":\"list\",\"uid\":0}\n"[..],
             b"{\"op\":\"list\",\"op\":\"audit\"}\n",
-            b"{\"op\":\"env\",\"name\":\"bad\"}\n",
+            b"{\"op\":\"env\",\"name\":\"KEY\"}\n",
+            b"{\"op\":\"run\",\"names\":[]}\n",
+            b"{\"op\":\"run\",\"names\":[\"bad\"]}\n",
+            b"{\"op\":\"run\",\"names\":[\"KEY\",\"KEY\"]}\n",
+            b"{\"op\":\"connect\",\"run\":\"00\",\"host\":\"a.example\"}\n",
+            b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"run\",\"names\":[\"KEY\"]}}\n",
             b"{\"op\":\"request\",\"name\":\"KEY\",\"body\":null}\n",
             b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":1,\"uids\":[4294967296]}\n",
             b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":9007199254740992,\"uids\":[]}\n",
@@ -466,7 +523,7 @@ mod tests {
             b"{\"op\":\"use\",\"name\":\"KEY\",\"domain\":\"a.example\"}\n",
             b"{\"op\":\"hub\",\"request\":{\"op\":\"list\"}}\n",
             b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"list\",\"op\":\"audit\"}}\n",
-            b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"env\",\"name\":\"KEY\"}}\n",
+            b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"connect\",\"run\":\"00\",\"host\":\"a.example\"}}\n",
             b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"list\",\"uid\":1}}\n",
             b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"vault_status\"}}\n",
             b"{\"op\":\"vault_status\",\"session\":null}\n",

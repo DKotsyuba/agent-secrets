@@ -1,8 +1,9 @@
 //! Agent Secrets CLI and MCP entry points for the local vault service.
 mod client;
 mod daemon;
+mod proxy;
 mod response;
-mod run_output;
+mod run;
 mod tools;
 mod vault;
 use agent_mcp_delivery::{InstallOptions, install, use_version};
@@ -141,9 +142,10 @@ enum Commands {
         #[arg(long)]
         body: bool,
     },
-    /// Give a trusted child process the actual secret values in its environment.
+    /// Run a command whose environment holds a marker in place of each secret.
     ///
-    /// Masking exact matches in stdout and stderr only mitigates accidental disclosure.
+    /// The service replaces markers in HTTPS and WSS requests to the hosts allowed
+    /// for the key. The command never receives a value.
     Run {
         #[arg(long = "secret", required = true, value_parser = parse_name)]
         secrets: Vec<String>,
@@ -352,35 +354,6 @@ async fn service_cli(req: Result<Value, &'static str>) -> ExitCode {
     }
 }
 
-/// Fetch trusted values for a single child and supervise its masked output.
-/// Reject names that can reach the loader or change command lookup before fetching any values.
-async fn run_trusted(names: Vec<String>, argv: Vec<OsString>) -> Result<ExitCode, &'static str> {
-    let (program, args) = argv.split_first().ok_or("invalid_request")?;
-    if names
-        .iter()
-        .any(|name| name == "PATH" || name.starts_with("LD_"))
-    {
-        return Err("invalid_request");
-    }
-    let mut secrets = Vec::with_capacity(names.len());
-    for name in names {
-        let mut data = client::call(json!({"op":"env", "name":name})).await?;
-        let Some(Value::String(value)) = data.as_object_mut().and_then(|obj| obj.remove("value"))
-        else {
-            return Err("unavailable");
-        };
-        let value = Zeroizing::new(value);
-        if !client::valid_value(&value) {
-            return Err("unavailable");
-        }
-        secrets.push((name, value));
-    }
-    let mut command = tokio::process::Command::new(program);
-    command.args(args);
-    run_output::run(command, &secrets)
-        .await
-        .map_err(|_| "unavailable")
-}
 /// Release qualification recorded in the embedded family manifest, so
 /// `doctor` and `get_status` report the same value the release tooling reads.
 /// An unreadable manifest fails closed to `not_verified`.
@@ -475,13 +448,16 @@ async fn main() -> ExitCode {
             })))
             .await
         }
-        Commands::Run { secrets, command } => match run_trusted(secrets, command).await {
-            Ok(code) => code,
-            Err(code) => {
+        Commands::Run { secrets, command } => {
+            let ran = match client::endpoint() {
+                Ok(endpoint) => run::run(endpoint, &secrets, &command).await,
+                Err(code) => Err(code),
+            };
+            ran.unwrap_or_else(|code| {
                 let _ = writeln!(io::stderr(), "{code}");
                 ExitCode::FAILURE
-            }
-        },
+            })
+        }
         Commands::SelfInstall {
             bundle,
             home,

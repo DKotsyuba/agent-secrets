@@ -208,11 +208,14 @@ fn eof_releases_stdio_process() {
 
 /// Bind a private Unix socket for a fixture that only speaks the product wire format.
 fn fixture_socket() -> (tempfile::TempDir, PathBuf, tokio::net::UnixListener) {
-    let dir = match std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP") {
-        Some(path) => tempfile::Builder::new().prefix("s").tempdir_in(path),
-        None => tempfile::Builder::new().prefix("s").tempdir(),
-    }
-    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP");
+    let dir = tempfile::Builder::new()
+        .prefix("s")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(base.map_or_else(std::env::temp_dir, PathBuf::from))
+        .unwrap();
     let path = dir.path().join("s");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     (dir, path, listener)
@@ -352,7 +355,7 @@ async fn mcp_service_tools() {
     .expect("MCP fixture deadline");
 }
 
-/// Verify the grant wire shape, bare CLI data and fixed errors including protected value refusal.
+/// Verify the grant and run wire shapes, bare CLI data and fixed errors.
 #[tokio::test]
 async fn cli_grants_and_trusted_runner() {
     use serde_json::json;
@@ -382,12 +385,14 @@ async fn cli_grants_and_trusted_runner() {
                 (json!({"op":"list"}), json!({"ok":true,"data":[]})),
                 (json!({"op":"audit"}), json!({"ok":true,"data":[]})),
                 (
-                    json!({"op":"env","name":"PROTECTED"}),
+                    json!({"op":"run","names":["PROTECTED"]}),
                     json!({"ok":false,"error":"forbidden"}),
                 ),
                 (
-                    json!({"op":"env","name":"FIXTURE"}),
-                    json!({"ok":true,"data":{"value":"fixture-value"}}),
+                    json!({"op":"run","names":["FIXTURE"]}),
+                    json!({"ok":true,"data":{"run":"00","ca":"","keys":[
+                        {"name":"FIXTURE","marker":"fixture-marker","domains":[]}
+                    ]}}),
                 ),
             ],
         );
@@ -469,7 +474,7 @@ async fn cli_grants_and_trusted_runner() {
                     "--",
                     "sh",
                     "-c",
-                    "test \"$FIXTURE\" = fixture-value && test \"$1\" = literal && exit 42",
+                    "test \"$FIXTURE\" = fixture-marker && test \"$1\" = literal && exit 42",
                     "test",
                     "literal",
                 ])
@@ -536,7 +541,20 @@ async fn cli_refuses_untrusted_endpoint_configuration() {
 async fn cli_run_refuses_loader_and_path_secrets() {
     let (_dir, path, listener) = fixture_socket();
     tokio::time::timeout(Duration::from_secs(10), async {
-        for forbidden in ["PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_CUSTOM"] {
+        for forbidden in [
+            "PATH",
+            "LD_PRELOAD",
+            "LD_CUSTOM",
+            "HTTPS_PROXY",
+            "WSS_PROXY",
+            "NO_PROXY",
+            "NODE_USE_ENV_PROXY",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+        ] {
             let output = fixture_command(&path)
                 .args([
                     "run",
@@ -564,4 +582,44 @@ async fn cli_run_refuses_loader_and_path_secrets() {
     })
     .await
     .expect("reserved environment names must be rejected before connecting to the fixture");
+}
+
+/// A killed runner cannot clean up, but the kernel closes the connection that holds the
+/// run, even while its child is still alive.
+#[tokio::test]
+async fn killed_runner_releases_its_run() {
+    use serde_json::json;
+    use tokio::io::AsyncReadExt as _;
+
+    let (_dir, path, listener) = fixture_socket();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut runner = fixture_command(&path)
+            .args(["run", "--secret", "KEY", "--", "/bin/sh", "-c"])
+            .arg("echo $$; exec /bin/sleep 30")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut lease = BufReader::new(socket);
+        let mut line = String::new();
+        lease.read_line(&mut line).await.unwrap();
+        let reply = json!({"ok":true,"data":{"run":"00","ca":"","keys":[
+            {"name":"KEY","marker":"marker","domains":[]}
+        ]}});
+        let reply = format!("{reply}\n");
+        lease.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        let mut output = BufReader::new(runner.stdout.take().unwrap());
+        let mut child = String::new();
+        output.read_line(&mut child).await.unwrap();
+        let child = rustix::process::Pid::from_raw(child.trim().parse().unwrap()).unwrap();
+        let open = tokio::time::timeout(Duration::from_millis(200), lease.read_u8()).await;
+        assert!(open.is_err(), "the run ended early");
+
+        runner.start_kill().unwrap();
+        assert!(lease.read_u8().await.is_err());
+        assert!(rustix::process::test_kill_process(child).is_ok());
+        rustix::process::kill_process(child, rustix::process::Signal::KILL).unwrap();
+    })
+    .await
+    .expect("killed runner deadline");
 }

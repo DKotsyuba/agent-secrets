@@ -40,8 +40,10 @@ registration.
    Systemd creates the runtime directory with mode `0750` and the state
    directory with mode `0700`. The unit gives the service no capabilities,
    hides home directories and makes the system filesystem read-only apart
-   from service-managed writable paths and private temporary storage. It
-   permits only Unix sockets. The fresh unit omits
+   from service-managed writable paths and private temporary storage. Besides
+   Unix sockets it permits IPv4 and IPv6, because the service itself connects to
+   the allowed hosts. The host needs DNS, outbound TCP port 443 for the service
+   account and system root certificates. The fresh unit omits
    `--key-file`. A clean state directory is required for fresh startup. The
    service then starts uninitialized and locked and can restart in that state.
    Ordinary vault access requires completed setup. Explicitly supplying
@@ -82,7 +84,7 @@ Before storing credentials, validate connectivity and peer identity with
 fixtures. Verify that an intended UID can see and use a key with a fixture
 grant, an ungranted UID cannot use it, and an agent UID cannot administer it.
 In passkey mode, also verify that the owner UID cannot administer keys from the
-CLI. Confirm trusted value retrieval is absent from MCP and Hub. A binary package
+CLI. Confirm that `agent-secrets run --secret NAME -- env` shows a marker. A binary package
 or unit syntax check alone cannot establish effective host isolation.
 
 ## CLI
@@ -98,7 +100,7 @@ or unit syntax check alone cannot establish effective host isolation.
 | `grant NAME --revision N [--uid UID]…` | Replaces the entire UID list and increments the revision. Omit all `--uid` flags to clear agent grants. |
 | `domains NAME --revision N [--domain HOST]… [--body]` | Replaces the allowed hosts and the body permission and increments the revision. Omit all `--domain` flags to allow no host, and omit `--body` to withdraw the body permission. |
 | `revoke NAME --revision N` | Removes the key. |
-| `run --secret NAME [--secret NAME]… -- COMMAND ARGS...` | Runs the command with the named trusted values in its environment and masks matching stdout and stderr. `PATH` and names beginning with `LD_` are reserved. |
+| `run --secret NAME [--secret NAME]… -- COMMAND ARGS...` | Runs the command with a marker for each named key in its environment. The service replaces markers in requests to allowed hosts. |
 | `mcp` | Serves the MCP tools over stdio. |
 
 The CLI carries no owner session. In passkey mode `audit`, `put`, `rotate`,
@@ -106,9 +108,11 @@ The CLI carries no owner session. In passkey mode `audit`, `put`, `rotate`,
 `list` and `run` cover only keys granted to the calling UID. Administer keys in
 Hub instead. In legacy mode the owner UID can use all of these commands.
 
-Allowed hosts are exact lowercase names such as `api.example.com`. They are
-stored and shown, but do not restrict `run`, which still gives the command the
-actual value. See [authorization](architecture.md#authorization) for the format.
+Allowed hosts are exact lowercase names such as `api.example.com`. A key without
+allowed hosts cannot be used anywhere. Allow the body permission only if the API
+needs the key in a request body or WebSocket message, because a host that stores
+bodies can make the value readable elsewhere. See
+[authorization](architecture.md#authorization) for the format.
 
 The optional `--mode trusted` flag keeps existing trusted creation scripts
 compatible. `put` rejects `--mode protected`, `--url` and `--method`.
@@ -119,39 +123,48 @@ revoking. If confirmation is lost or a revision conflicts, read current
 metadata and audit before deciding whether to submit another mutation.
 Revoke any exposed copies at the credential provider as well.
 
-Only launch trusted commands you are willing to give the actual values.
-Those values may be inherited or copied by the child. Keep values out of
-shell arguments, history, logs and transcripts.
+### Run a command
 
-`run` mitigates accidental disclosure by replacing exact, nonempty injected
-values in each original output stream with `[REDACTED]` by default. If an injected value could appear within the
-marker or form across its edges, the runner uses `[MASKED]`, or a tab if
-neither bracketed marker is safe.
-It masks substrings, so short values can also change unrelated
-output. Adjacent matches get separate markers and overlapping matches share
-one. It preserves other bytes, including binary data, and inherits stdin as
-provided. The command sees pipes on stdout and stderr, which can change its
-buffering, terminal detection and formatting. Filtering covers each stream
-independently. Encoded, transformed or partial values and values split across
-the two streams can still be disclosed. Files, network traffic, direct terminal
-writes and other channels remain under the command's control.
+`run` gives the command `NAME=AGENTSECRETS…` for each key. The command uses the
+variable as if it held the value. The service puts the value into HTTPS and WSS
+requests to the allowed hosts and turns it back into the marker in responses. See
+[marker proxy](architecture.md#marker-proxy) for the exact rules.
 
-After both streams drain, `run` returns the child's exit code or 128 plus its
-terminating signal. A downstream broken pipe returns 141. Other output errors
-return 1. After child exit, each pipe has a two-second cumulative budget for
-reads, including pipes with continuing output. If a pipe exhausts its budget,
-output can be incomplete and the runner returns 1 once queued output has
-drained. Time spent waiting for downstream writes does not use this budget.
+The runner also sets these variables, which cannot be key names:
 
-With no terminal on the three standard descriptors, the command runs in its
-own process group. Background helpers can continue after a normal exit if
-they close both output pipes. The runner stops remaining group members on
-cancellation, output failure or a read budget timeout. With a terminal, the
-command shares the caller's group to preserve terminal input and job control,
-so cleanup targets the direct child. Descendants outside the managed group
-can outlive the runner. On HUP, INT, QUIT or TERM, the runner forwards the
-signal and keeps draining both streams for up to one second before forced
-cleanup, then returns 128 plus the received signal.
+- `HTTPS_PROXY` and `WSS_PROXY` in both spellings, with a token for this run.
+  An existing HTTPS proxy setting is replaced. `HTTP_PROXY` stays as it is.
+- `NO_PROXY` and `no_proxy`, extended by `localhost,127.0.0.1,::1`. A host that is
+  already excluded there receives the marker instead of the value.
+- `NODE_USE_ENV_PROXY=1`.
+- `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`
+  and `GIT_SSL_CAINFO`, which point to a temporary file with the system roots and
+  the certificate of the service. The file is removed at the end. A killed runner
+  leaves it behind, but it holds only public certificates.
+
+`PATH` and names beginning with `LD_` are reserved too.
+
+These programs do not work with a key: programs with their own certificate store
+or without proxy support, programs that speak only HTTP/2, APIs that sign requests
+with the key and anything that is not HTTP. They send the marker or fail to connect.
+
+If a request is refused, the program sees HTTP 403 with `agent_secrets_refused` and
+a reason. The audit shows the same refusal. Only the owner can change the allowed
+hosts, the body permission and the grants. Changes apply to the next request.
+Restart the run to use a newly allowed host.
+
+The command inherits stdin, stdout and stderr. `run` returns its exit code or 128
+plus its terminating signal, and 1 with an error code on stderr if the command did
+not start.
+
+With no terminal on the three standard descriptors, the command runs in its own
+process group. Background helpers can continue after a normal exit, but their
+markers no longer work. With a terminal, the command shares the caller's group to
+preserve terminal input and job control. On HUP, INT, QUIT or TERM, the runner
+forwards the signal, waits up to one second, kills what is left of the command or
+its group and returns 128 plus the received signal. This also applies to Ctrl-C in
+an interactive program. Descendants outside the managed group can outlive the
+runner.
 
 ## Upgrade from protected forwarding
 
@@ -176,10 +189,8 @@ To convert a master-key vault to passkey mode, follow the
 
 Protected HTTPS forwarding is removed. Update workflows that use
 `agent-secrets request`, `agent-secrets proxy`, the Unix socket `request`
-operation or the MCP tool `secret_http_request`. If a workflow can give a
-trusted process the actual value, provision a fresh credential as a trusted
-key and explicitly grant the intended UID. Workflows that require the
-credential to stay hidden from the calling process need a separate solution.
+operation or the MCP tool `secret_http_request`. Provision a fresh credential as
+a trusted key, allow its hosts, grant the intended UID and use `run`.
 
 Existing protected records stay encrypted and disabled. Only the owner can
 list their redacted metadata and revoke them using the current revision.
@@ -192,17 +203,26 @@ An older daemon that supports forwarding can treat restored protected
 records as usable. Keep restores on Agent Secrets 0.1.4 or later to preserve
 the disabled policy.
 
-When reviewing the installed unit, remove its dependency on
-`network.target` and restrict address families to `AF_UNIX`, as in the
-[packaged unit](../packaging/agent-secrets.service).
-
-## Upgrade to separate audit logs and allowed hosts
+## Upgrade to the marker proxy
 
 State from Agent Secrets 0.1.4 loads unchanged in both vault modes. Existing
 keys start with no allowed hosts and no body permission. Before upgrading a
 passkey vault, grant the owner UID every key that programs under that UID need,
 because its implicit access ends. Use Hub for all key administration afterward.
 Hub needs its own support for `domains` before it can edit allowed hosts.
+
+`run` no longer gives a command the value. The Unix operation `env` is removed, so
+replace the service and the CLI together. An older CLI gets `invalid_request` from
+the new service.
+
+1. In the installed unit, set `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` as
+   in the [packaged unit](../packaging/agent-secrets.service). Keep the other
+   restrictions. Check that the service account can reach DNS and TCP port 443.
+2. Install the binary, restart the service and unlock the vault.
+3. Set the allowed hosts of every key. Until then a request with its marker gets a
+   403. Add the body permission only where an API needs it.
+4. Programs that need the value itself, such as those that sign requests, cannot
+   use Agent Secrets. Provide their credentials in another way.
 
 The first recorded use, or the first key with allowed hosts, adds fields that
 0.1.4 refuses to load. Take a [consistent backup](#backup-and-restore) before

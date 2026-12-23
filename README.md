@@ -4,11 +4,11 @@ Agent Secrets manages credentials for agents on one Linux host. A service
 running under a dedicated Unix UID stores the credentials and enforces access
 per key. The CLI and stdio MCP server connect over a Unix socket.
 
-Trusted keys give a permitted process the actual value in its environment.
-`agent-secrets run` masks exact injected values in the command's stdout and
-stderr, including matches split across writes. The default marker is
-`[REDACTED]`. Masking reduces accidental disclosure. Use the runner only when
-the process, its descendants and the account running it can handle the value.
+A credential value never leaves the service except inside an HTTPS or secure
+WebSocket request to a host the owner allowed for that key.
+`agent-secrets run` starts a command with an inert marker in the usual variable.
+The service replaces the marker on the way to the host and masks the value in the
+response. The same script runs unchanged elsewhere with the real value.
 
 A project label organizes keys. Linux UIDs determine who can use them, so agents
 sharing a UID share the same access across projects.
@@ -42,17 +42,21 @@ through stdin.
 
 ```sh
 agent-secrets put EXAMPLE_API --description "Example API" --project demo \
-  --uid 2001 < /path/to/private/value
+  --uid 2001 --domain api.example.com < /path/to/private/value
 ```
 
-A permitted account can then supply the credential to its trusted command.
+A permitted account can then use the key without seeing it.
 
 ```sh
-agent-secrets run --secret EXAMPLE_API -- /path/to/trusted-command
+agent-secrets run --secret EXAMPLE_API -- sh -c \
+  'curl -H "Authorization: Bearer $EXAMPLE_API" https://api.example.com/v1/status'
 ```
 
+Programs need standard proxy and certificate settings and HTTP/1.1. See
+[running a command](docs/operations.md#run-a-command) for the limits.
+
 Use [the CLI reference](docs/operations.md#cli) for rotation, grant changes,
-revocation and trusted commands. For MCP registration and
+revocation and allowed hosts. For MCP registration and
 optional Hub administration, follow the [operator guide](docs/operations.md).
 
 ## MCP tools

@@ -16,13 +16,22 @@ Agent Secrets enforces code and ticket expiry, single use and setup scope.
 Keep both proofs out of logs, URLs, agent transcripts and browser storage.
 Once setup succeeds, the passkey vault starts locked after every restart.
 
-A trusted key gives the actual value to an eligible process through the CLI
-runner. The process, its descendants and the account running it can disclose
-the credential. Exact-value masking on captured stdout and stderr reduces
-accidental disclosure. Restrict grants to accounts and commands you trust with
-the actual value.
+No operation returns a credential value. An eligible process gets a marker, and
+the service replaces it only inside a verified TLS connection to a host the owner
+allowed for the key. The process can still do everything the key permits at that
+host, including spending. Grant keys to accounts you trust with that use, and give
+keys narrow rights at the provider.
 
-The daemon communicates over the local Unix socket. Legacy protected records
+An allowed host is trusted with the value. The service masks the value in responses
+in its raw, percent-encoded, JSON-escaped and Basic forms, but cannot recognize
+other transformations. Do not allow a host that stores request data and shows it
+through another host, and grant the body permission sparingly. Responses may contain
+other credentials that the host issues. The service does not hide those.
+
+The service accepts requests over the local Unix socket and opens connections only
+to allowed hosts. Its certificate authority exists in memory and is trusted only by
+commands started with `run`. The local port of a run requires a random token, which
+other processes of the same UID can read. Legacy protected records
 stay encrypted and disabled. Only the owner can list their redacted metadata
 or revoke them. The upgrade never grants access to their stored values.
 
@@ -45,7 +54,8 @@ and the local socket. Use only a trusted Hub origin and serving host. Software
 serving the page can capture unlock material, and compromise of the service
 UID or trusted host administrator is outside the confidentiality boundary.
 An open vault serves eligible local callers under the existing UID grants.
-Global lock blocks new access, but cannot undo disclosure or upstream effects.
+Global lock blocks new requests and ends open WebSocket sessions, but cannot undo
+upstream effects.
 
 Keep the legacy Hub token file private and use the token only in a trusted
 Hub session.
