@@ -24,14 +24,14 @@
   Repeated use collapses into one record with a count, refusals carry a reason,
   and successful `list` and `audit` calls are no longer recorded.
 - 0.1.4 state loads unchanged, but 0.1.4 cannot load state with the new fields.
+- `cargo xtask standard check` now runs `xtask/check-bridge-only.sh`, which
+  refuses tracked code that writes text into an agent session without Agent
+  Bridge.
 
 ### Removed
 
 - The Unix operation `env` and the output masking of `run`. No operation returns a
   credential value.
-- `cargo xtask standard check` now runs `xtask/check-bridge-only.sh`, which
-  refuses tracked code that writes text into an agent session without Agent
-  Bridge.
 
 ## 0.1.4
 
