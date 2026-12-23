@@ -65,7 +65,9 @@ upstream effects.
 Keep the legacy Hub token file private and use the token only in a trusted
 Hub session.
 
-Report security issues privately to the repository owner. Describe the affected
+Report security issues through
+[private vulnerability reporting](https://github.com/DKotsyuba/agent-secrets/security/advisories/new),
+not in a public issue. Describe the affected
 entry point, required account or permission, and observed impact using fixtures.
 Keep real credentials, token values, sensitive payloads and private state out of
 issues, logs, screenshots and reproduction transcripts.

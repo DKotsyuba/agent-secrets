@@ -21,7 +21,19 @@ done
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || { echo 'Use an explicit version' >&2; exit 2; }
 [[ "$REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo 'Repository is missing or invalid' >&2; exit 2; }
 [[ "$home" == /* && "$bin_dir" == /* ]] || { echo 'Installation paths must be absolute' >&2; exit 2; }
-case "$(uname -s):$(uname -m)" in Darwin:arm64) target=aarch64-apple-darwin;; *) echo 'This installer is currently macOS arm64 only' >&2; exit 2;; esac
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64) target=aarch64-apple-darwin;;
+  Linux:x86_64) target=x86_64-unknown-linux-gnu;;
+  *) echo 'This installer supports macOS arm64 and Linux x86_64 only' >&2; exit 2;;
+esac
+if command -v shasum >/dev/null 2>&1; then
+  hash_command=(shasum -a 256)
+elif command -v sha256sum >/dev/null 2>&1; then
+  hash_command=(sha256sum)
+else
+  echo 'A SHA-256 utility (shasum or sha256sum) is required' >&2
+  exit 1
+fi
 asset="$PRODUCT-$target"
 temp=$(mktemp -d "${TMPDIR:-/tmp}/agent-mcp-install.XXXXXXXX")
 trap 'rm -rf -- "$temp"' EXIT
@@ -48,7 +60,7 @@ download "$asset" "$temp/bundle/$asset" 536870912
 for name in "$asset" release-manifest.json; do
   expected=$(awk -v n="$name" '$2 == n {count++; hash=$1} END {if(count != 1) exit 1; print hash}' "$temp/SHA256SUMS")
   [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid checksum entry' >&2; exit 1; }
-  actual=$(shasum -a 256 "$temp/bundle/$name" | awk '{print $1}')
+  actual=$("${hash_command[@]}" "$temp/bundle/$name" | awk '{print $1}')
   [[ "$actual" == "$expected" ]] || { echo 'Checksum mismatch; no candidate executed' >&2; exit 1; }
 done
 # Checksums are not signatures. Trust is the authenticated GitHub origin / explicitly selected public origin.

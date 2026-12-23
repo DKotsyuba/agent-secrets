@@ -3,7 +3,7 @@
 One binary provides the Linux secret service, its CLI clients and a stdio MCP
 adapter. The service runs under a dedicated Unix UID and owns the persistent
 vault state. The CLI and MCP adapters connect to its Unix socket.
-Hub 0.4.57 provides a same-origin owner administration adapter for setup and
+Hub 0.4.60 provides a same-origin owner administration adapter for setup and
 ongoing administration.
 
 ## Authorization

@@ -1,6 +1,7 @@
 # Agent Secrets agent instructions
 
-Read [architecture.md](docs/architecture.md) for behavior and
+Start with the [documentation index](docs/index.md). Read
+[architecture.md](docs/architecture.md) for behavior and
 [MCP_RESPONSE_STANDARD.md](docs/MCP_RESPONSE_STANDARD.md) for the
 `rust-minijinja-v1` response profile.
 
@@ -31,8 +32,9 @@ keep owner mutations and trusted value retrieval out of MCP. Hub administration
 requires owner proof and uses only its explicit operation allowlist.
 
 Keep credentials out of diagnostics, audit, metadata, fixtures and MCP views.
-The trusted CLI runner injects values into the requested command's environment.
-Limit daemon communication to Unix sockets. Keep legacy protected records
+No operation returns a value: `run` gives a command only markers, and the service
+substitutes values in TLS connections to allowed hosts. Accept requests only over the
+Unix socket and open outbound connections only to allowed hosts. Keep legacy protected records
 encrypted and disabled, with redacted metadata and revocation available only
 to the owner.
 Reserve MCP stdout for protocol traffic. Render normal MCP text with strict
