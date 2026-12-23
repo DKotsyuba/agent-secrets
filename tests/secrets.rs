@@ -448,7 +448,7 @@ fn cli_credential_lifecycle() {
         json!([{
             "name":"QA_TRUSTED", "description":"QA fixture", "project":"test-project",
             "mode":"trusted", "url":null, "method":null, "uids":[], "expires_at":null,
-            "revision":first_revision
+            "revision":first_revision, "domains":[], "body":false
         }])
     );
     fixture.assert_trusted_value(ORIGINAL);
@@ -473,7 +473,14 @@ fn cli_credential_lifecycle() {
     let entries = audit.as_array().unwrap();
     for entry in entries {
         let fields = entry.as_object().unwrap();
-        assert_eq!(fields.len(), 5);
+        // Use of a key carries a count, and a refused use also a reason.
+        let extra = match (entry["op"] == "env", entry["ok"] == true) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+        };
+        assert_eq!(fields.len(), 5 + extra);
+        assert!(entry["op"] != "list" && entry["op"] != "audit");
         assert!(entry["at"].is_u64() && entry["op"].is_string() && entry["ok"].is_boolean());
         assert_eq!(entry["uid"].as_u64(), Some(u64::from(fixture.uid)));
         assert!(
@@ -674,7 +681,7 @@ fn legacy_protected_record_is_inert() {
     let expected_list = json!([{
         "name":"QA_LEGACY", "description":"legacy fixture", "project":null,
         "mode":"protected", "url":null, "method":null, "uids":[fixture.uid],
-        "expires_at":null, "revision":1
+        "expires_at":null, "revision":1, "domains":[], "body":false
     }]);
     assert_eq!(fixture.data(&["list"], None), expected_list);
     assert_eq!(fixture.wire_data(&hub_list(None)), expected_list);
@@ -989,6 +996,60 @@ fn vault_admin_requires_owner_peer_uid() {
         "forbidden",
     );
     fixture.wire_refuses(&json!({"op":"vault_keys","session":session}), "forbidden");
+}
+
+/// Drives the raw socket and CLI as the owner UID once the vault uses passkeys. Only
+/// the session wrapper may administer keys, including their allowed hosts.
+#[test]
+fn raw_owner_is_an_ordinary_peer_in_passkey_mode() {
+    let fixture = Fixture::start();
+    fixture.data(
+        &["put", "QA_TRUSTED", "--domain", "api.example.com"],
+        Some(ORIGINAL),
+    );
+    let before = fixture.data(&["list"], None);
+    assert_eq!(before[0]["domains"], json!(["api.example.com"]));
+    let revision = before[0]["revision"].as_u64().unwrap();
+    let session = vault_session(&fixture, &vault_activation());
+
+    assert_eq!(fixture.data(&["list"], None), json!([]));
+    let text = revision.to_string();
+    for (args, input) in [
+        (&["put", "QA_NEW"][..], Some(ROTATED)),
+        (
+            &["rotate", "QA_TRUSTED", "--revision", &text],
+            Some(ROTATED),
+        ),
+        (
+            &["grant", "QA_TRUSTED", "--revision", &text, "--uid", "0"],
+            None,
+        ),
+        (
+            &["domains", "QA_TRUSTED", "--revision", &text, "--body"],
+            None,
+        ),
+        (&["revoke", "QA_TRUSTED", "--revision", &text], None),
+        (&["audit"], None),
+    ] {
+        fixture.refuses(args, input, "forbidden");
+    }
+    fixture.refuses_run("QA_TRUSTED", "forbidden");
+
+    let hub = |request: Value| json!({"op":"hub","session":session,"request":request});
+    assert_eq!(fixture.wire_data(&hub(json!({"op":"list"}))), before);
+    fixture.wire_data(&hub(json!({"op":"domains","name":"QA_TRUSTED",
+        "revision":revision,"domains":["b.example"],"body":true})));
+    let after = fixture.wire_data(&hub(json!({"op":"list"})));
+    assert_eq!(
+        (&after[0]["domains"], &after[0]["body"]),
+        (&json!(["b.example"]), &json!(true))
+    );
+    let audit = fixture.wire_data(&hub(json!({"op":"audit"})));
+    assert!(
+        audit.as_array().unwrap().iter().any(|row| {
+            row["op"] == "domains" && row["ok"] == true && row.get("count").is_none()
+        })
+    );
 }
 
 /// Returns an ephemeral proof after checking its complete wire shape and lifetime.

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Allowed hosts and a body permission for each key, set with `put` or the owner
+  operation `domains`, and shown by `list` and the MCP tool `list_secrets`.
+  They do not restrict `run`.
+
+### Changed
+
+- In passkey mode the owner UID administers keys only with a session through
+  the `hub` wrapper. Without one it lists and uses only keys granted to it, and
+  CLI administration returns `forbidden`. Legacy mode is unchanged.
+- Administration and key use have separate audit logs of 1000 records each.
+  Repeated use collapses into one record with a count, refusals carry a reason,
+  and successful `list` and `audit` calls are no longer recorded.
+- 0.1.4 state loads unchanged, but 0.1.4 cannot load state with the new fields.
+
 ## 0.1.4
 
 ### Changed

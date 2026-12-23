@@ -81,7 +81,8 @@ starting the service against that directory.
 Before storing credentials, validate connectivity and peer identity with
 fixtures. Verify that an intended UID can see and use a key with a fixture
 grant, an ungranted UID cannot use it, and an agent UID cannot administer it.
-Confirm trusted value retrieval is absent from MCP and Hub. A binary package
+In passkey mode, also verify that the owner UID cannot administer keys from the
+CLI. Confirm trusted value retrieval is absent from MCP and Hub. A binary package
 or unit syntax check alone cannot establish effective host isolation.
 
 ## CLI
@@ -91,13 +92,23 @@ or unit syntax check alone cannot establish effective host isolation.
 | `serve --socket PATH --state-dir DIR [--key-file FILE] --owner-uid UID` | Runs the local service. Existing legacy state requires its matching key file. |
 | `init` | Issues a single-use setup code to the configured owner in an interactive terminal. Also works on legacy state for conversion. |
 | `list` | Shows metadata visible to the caller. |
-| `audit` | Shows owner-only audit records, newest first. |
-| `put NAME [--description TEXT] [--project SLUG] [--mode trusted] [--uid UID]… [--expires-at UNIX]` | Creates a trusted key. The value comes from stdin. |
+| `audit` | Shows owner-only administration and use records, newest first. |
+| `put NAME [--description TEXT] [--project SLUG] [--mode trusted] [--uid UID]… [--expires-at UNIX] [--domain HOST]… [--body]` | Creates a trusted key. The value comes from stdin. |
 | `rotate NAME --revision N` | Replaces the value from stdin. |
 | `grant NAME --revision N [--uid UID]…` | Replaces the entire UID list and increments the revision. Omit all `--uid` flags to clear agent grants. |
+| `domains NAME --revision N [--domain HOST]… [--body]` | Replaces the allowed hosts and the body permission and increments the revision. Omit all `--domain` flags to allow no host, and omit `--body` to withdraw the body permission. |
 | `revoke NAME --revision N` | Removes the key. |
 | `run --secret NAME [--secret NAME]… -- COMMAND ARGS...` | Runs the command with the named trusted values in its environment and masks matching stdout and stderr. `PATH` and names beginning with `LD_` are reserved. |
 | `mcp` | Serves the MCP tools over stdio. |
+
+The CLI carries no owner session. In passkey mode `audit`, `put`, `rotate`,
+`grant`, `domains` and `revoke` return `forbidden` even for the owner UID, and
+`list` and `run` cover only keys granted to the calling UID. Administer keys in
+Hub instead. In legacy mode the owner UID can use all of these commands.
+
+Allowed hosts are exact lowercase names such as `api.example.com`. They are
+stored and shown, but do not restrict `run`, which still gives the command the
+actual value. See [authorization](architecture.md#authorization) for the format.
 
 The optional `--mode trusted` flag keeps existing trusted creation scripts
 compatible. `put` rejects `--mode protected`, `--url` and `--method`.
@@ -185,6 +196,19 @@ When reviewing the installed unit, remove its dependency on
 `network.target` and restrict address families to `AF_UNIX`, as in the
 [packaged unit](../packaging/agent-secrets.service).
 
+## Upgrade to separate audit logs and allowed hosts
+
+State from Agent Secrets 0.1.4 loads unchanged in both vault modes. Existing
+keys start with no allowed hosts and no body permission. Before upgrading a
+passkey vault, grant the owner UID every key that programs under that UID need,
+because its implicit access ends. Use Hub for all key administration afterward.
+Hub needs its own support for `domains` before it can edit allowed hosts.
+
+The first recorded use, or the first key with allowed hosts, adds fields that
+0.1.4 refuses to load. Take a [consistent backup](#backup-and-restore) before
+the upgrade. Returning to 0.1.4 means restoring that backup, which discards
+later changes.
+
 ## MCP registration
 
 In your MCP host, register a local stdio server with executable
@@ -255,9 +279,9 @@ view while access belongs to the numeric Unix UID across all projects.
    master key. Preserve it securely for legacy recovery.
 2. Follow the [daemon-first upgrade order](#upgrade-from-protected-forwarding).
    Keep the installed unit's `--key-file` path, the same state directory and
-   the matching master key. An old Hub runs with raw local owner authority
-   and can bypass the Hub session boundary while the vault is open. Keep
-   wrapper failures closed. Never fall back to raw owner requests.
+   the matching master key. An old Hub uses raw owner requests, which the
+   service honors only until conversion to passkey mode. Keep wrapper failures
+   closed. Never fall back to raw owner requests.
 3. Follow [the private owner setup steps](#set-up-as-the-owner) to convert the
    existing entries and grants to passkey mode. Keep the recovery secret and
    verify passkey mode after a failed or lost reply before retrying. Add and

@@ -26,10 +26,12 @@ const DATA: &str = "vault.bin";
 const LOCK: &str = "vault.lock";
 const FORMAT: &[u8] = b"agent-secrets/v1";
 const MAX_REVISION: u64 = (1 << 53) - 1;
-const MAX_AUDIT: usize = 200;
+/// Bounds the administrative and the use log separately.
+const MAX_AUDIT: usize = 1000;
+const MAX_DOMAINS: usize = 32;
 const MAX_ENTRIES_BYTES: usize = 8 * 1024 * 1024;
-// Separate space for the bounded audit, envelope, nonce and authentication tag.
-const MAX_FILE: usize = MAX_ENTRIES_BYTES + 64 * 1024;
+// Separate space for both bounded logs, the envelope, nonce and authentication tag.
+const MAX_FILE: usize = MAX_ENTRIES_BYTES + 1024 * 1024;
 const INVALID: &str = "invalid_request";
 const UNAVAILABLE: &str = "unavailable";
 const FORBIDDEN: &str = "forbidden";
@@ -79,6 +81,41 @@ fn grants(req: &Value) -> Result<Vec<u32>, &'static str> {
     field(req, "uids")
 }
 
+/// Accept an exact lowercase DNS name with at least one dot. A final label that
+/// starts with a letter excludes every numeric spelling of an IPv4 address.
+fn valid_domain(domain: &str) -> bool {
+    domain.len() <= 253
+        && domain
+            .rsplit_once('.')
+            .is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_lowercase()))
+        && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// Accept a bounded list of unique host names. An empty list permits no use.
+pub(crate) fn valid_domains(domains: &[String]) -> bool {
+    domains.len() <= MAX_DOMAINS
+        && domains
+            .iter()
+            .enumerate()
+            .all(|(i, domain)| valid_domain(domain) && !domains[..i].contains(domain))
+}
+
+/// Read the complete destination policy without normalizing any host name.
+pub(crate) fn destinations(req: &Value) -> Result<(Vec<String>, bool), &'static str> {
+    let domains: Vec<String> = field(req, "domains")?;
+    if !valid_domains(&domains) {
+        return Err(INVALID);
+    }
+    Ok((domains, field(req, "body")?))
+}
+
 /// Require a literal trusted mode and the normalized null endpoint placeholders.
 pub(crate) fn trusted_put(req: &Value) -> bool {
     req["mode"] == "trusted"
@@ -99,6 +136,10 @@ struct Metadata {
     uids: Vec<u32>,
     expires_at: Option<u64>,
     revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    body: bool,
 }
 
 impl Metadata {
@@ -107,6 +148,7 @@ impl Metadata {
         if !trusted_put(req) {
             return Err(INVALID);
         }
+        let (domains, body) = destinations(req)?;
         let meta = Self {
             name: name.to_owned(),
             description: field(req, "description")?,
@@ -117,6 +159,8 @@ impl Metadata {
             uids: grants(req)?,
             expires_at: field(req, "expires_at")?,
             revision,
+            domains,
+            body,
         };
         if meta.description.len() > 512
             || meta.project.as_ref().is_some_and(|p| {
@@ -136,7 +180,8 @@ impl Metadata {
         json!({
             "name": self.name, "description": self.description, "project": self.project,
             "mode": self.mode, "url": null, "method": null, "uids": self.uids,
-            "expires_at": self.expires_at, "revision": self.revision
+            "expires_at": self.expires_at, "revision": self.revision,
+            "domains": self.domains, "body": self.body
         })
     }
 
@@ -161,8 +206,9 @@ impl Drop for Entry {
     }
 }
 
-/// Audit fields are independent of request and response payloads.
-#[derive(Serialize, Deserialize)]
+/// Audit fields are independent of request and response payloads. Only the use
+/// log fills the optional fields, which older records lack.
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Audit {
     at: u64,
@@ -170,6 +216,33 @@ struct Audit {
     op: String,
     name: Option<String>,
     ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    count: Option<u64>,
+}
+
+impl Audit {
+    /// Everything except the time and count, which a repeated use updates.
+    fn identity(&self) -> impl PartialEq {
+        (
+            self.uid,
+            &self.op,
+            &self.name,
+            self.ok,
+            &self.domain,
+            &self.reason,
+        )
+    }
+}
+
+/// The recorded reason one key stopped an outgoing request.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Refusal {
+    pub(crate) name: String,
+    pub(crate) reason: &'static str,
 }
 
 /// The high-water mark survives deletion of the last entry.
@@ -178,30 +251,64 @@ struct Audit {
 struct State {
     revision: u64,
     entries: Vec<Entry>,
+    /// Operations with owner authority, plus everything recorded before `uses`.
     audit: VecDeque<Audit>,
+    /// Key use and refused calls by peers without owner authority.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    uses: VecDeque<Audit>,
 }
 
-/// Only the value or the grant list can be replaced in place.
+/// The value, the grant list and the destination policy are replaced independently.
 enum Change<'a> {
     Rotate(&'a str),
     Grant(Vec<u32>),
+    Domains(Vec<String>, bool),
     Revoke,
 }
 
 impl State {
-    /// Records a recognized operation, retaining only validated names and outcomes.
-    fn record(&mut self, at: u64, uid: u32, op: &str, name: &str, ok: bool) {
-        let name = (valid_name(name)
-            && (ok || self.entries.iter().any(|e| e.metadata.name == name)))
-        .then(|| name.to_owned());
-        self.audit.push_front(Audit {
-            at,
-            uid,
-            op: op.to_owned(),
-            name,
-            ok,
-        });
+    /// Keep only validated names and domains. A name absent from the vault is
+    /// recorded only for a successful operation, such as a revoke.
+    fn sanitize(&self, event: &mut Audit) {
+        if event.name.as_ref().is_some_and(|name| {
+            !valid_name(name)
+                || (!event.ok && !self.entries.iter().any(|e| e.metadata.name == *name))
+        }) {
+            event.name = None;
+        }
+        if event.domain.as_ref().is_some_and(|d| !valid_domain(d)) {
+            event.domain = None;
+        }
+    }
+
+    /// Record an operation that ran with owner authority.
+    fn record_admin(&mut self, mut event: Audit) {
+        self.sanitize(&mut event);
+        self.audit.push_front(event);
         self.audit.truncate(MAX_AUDIT);
+    }
+
+    /// Record a use or a refused call in its own log, so that no peer can displace
+    /// administration. Consecutive identical records become one with a count.
+    fn record_use(&mut self, mut event: Audit) {
+        self.sanitize(&mut event);
+        if let Some(last) = self.uses.front_mut()
+            && last.identity() == event.identity()
+        {
+            last.at = event.at;
+            last.count = last.count.map(|n| n.saturating_add(1));
+            return;
+        }
+        event.count = Some(1);
+        self.uses.push_front(event);
+        self.uses.truncate(MAX_AUDIT);
+    }
+
+    /// Merge both logs, newest first.
+    fn audit_rows(&self) -> Result<Value, &'static str> {
+        let mut rows: Vec<_> = self.uses.iter().chain(&self.audit).collect();
+        rows.sort_by_key(|event| std::cmp::Reverse(event.at));
+        serde_json::to_value(rows).map_err(unavailable)
     }
 
     /// Release only live trusted entries to the owner or a granted peer.
@@ -255,6 +362,10 @@ impl State {
             let change = match op {
                 "rotate" => Change::Rotate(credential(req)?),
                 "grant" => Change::Grant(grants(req)?),
+                "domains" => {
+                    let (domains, body) = destinations(req)?;
+                    Change::Domains(domains, body)
+                }
                 "revoke" => Change::Revoke,
                 _ => return Err(INVALID),
             };
@@ -271,6 +382,11 @@ impl State {
                     self.revision = next.ok_or(UNAVAILABLE)?;
                     entry.metadata.uids = uids;
                 }
+                Change::Domains(domains, body) => {
+                    self.revision = next.ok_or(UNAVAILABLE)?;
+                    entry.metadata.domains = domains;
+                    entry.metadata.body = body;
+                }
                 Change::Revoke => {
                     self.entries.remove(index);
                     return Ok(json!({"name": name}));
@@ -283,7 +399,7 @@ impl State {
 
     /// Keep a full owner list within the wire budget even as revisions grow.
     fn fits(&self) -> Result<bool, &'static str> {
-        let metadata: Vec<_> = self.entries.iter().map(|e| &e.metadata).collect();
+        let metadata: Vec<_> = self.entries.iter().map(|e| e.metadata.listed()).collect();
         let reserve = 16 * metadata.len();
         Ok(
             serde_json::to_vec(&metadata).map_err(unavailable)?.len() + reserve + 32 <= 1024 * 1024
@@ -558,7 +674,9 @@ impl Vault {
         Ok(())
     }
 
-    /// Handle owner controls or audit and persist a data operation before releasing its result.
+    /// Handle one wire request from a kernel-authenticated peer. The owner UID alone
+    /// administers keys only in legacy mode. In every other mode that authority
+    /// needs a session through the `hub` wrapper.
     pub(crate) fn apply(
         &mut self,
         uid: u32,
@@ -576,12 +694,31 @@ impl Vault {
                 self.control(op, req)
             };
         }
+        let owner = self.raw_owner(owner);
+        self.operate(uid, owner, op, req)
+    }
+
+    /// Whether the owner UID has authority over keys without a session.
+    fn raw_owner(&self, owner: bool) -> bool {
+        owner && matches!(self.mode, Mode::Legacy(_))
+    }
+
+    /// Run a data operation with settled authority and persist everything except
+    /// successful reads before releasing the result.
+    fn operate(
+        &mut self,
+        uid: u32,
+        owner: bool,
+        op: &str,
+        req: &Value,
+    ) -> Result<Value, &'static str> {
         let fields = match op {
             "list" | "audit" => 1,
             "env" => 2,
             "revoke" => 3,
             "rotate" | "grant" => 4,
-            "put" => 10,
+            "domains" => 5,
+            "put" => 12,
             _ => return Err(INVALID),
         };
         let mut state = self.load()?;
@@ -611,22 +748,98 @@ impl Vault {
                     .access(uid, owner, name, at)
                     .map(|entry| json!({"value": entry.value})),
                 _ if !owner => Err(FORBIDDEN),
-                "audit" => serde_json::to_value(&state.audit).map_err(unavailable),
+                "audit" => state.audit_rows(),
                 _ => state.mutate(op, name, req),
             }
         };
-        if result.is_ok() && matches!(op, "put" | "rotate" | "grant") && !state.fits()? {
+        if result.is_ok() && matches!(op, "list" | "audit") {
+            return result;
+        }
+        if result.is_ok()
+            && matches!(op, "put" | "rotate" | "grant" | "domains")
+            && !state.fits()?
+        {
             state = self.load()?;
             result = Err(UNAVAILABLE);
         }
-        let audit_name = if matches!(result, Err(INVALID)) || (!owner && op != "env") {
-            ""
-        } else {
-            name
+        let hidden = matches!(result, Err(INVALID)) || (!owner && op != "env");
+        let mut event = Audit {
+            at,
+            uid,
+            op: op.to_owned(),
+            name: (!hidden).then(|| name.to_owned()),
+            ok: result.is_ok(),
+            ..Audit::default()
         };
-        state.record(at, uid, op, audit_name, result.is_ok());
+        if owner && op != "env" {
+            state.record_admin(event);
+        } else {
+            event.reason = result.as_ref().err().map(|&code| code.to_owned());
+            state.record_use(event);
+        }
         self.save(&state)?;
         result
+    }
+
+    /// Decide one outgoing request to `domain` as a whole. Each key is a name and
+    /// whether its value goes into the body. Values are returned in the same order,
+    /// and only after every use is durable. One refused key releases nothing, and
+    /// only that refusal is recorded. An outer error, as for a locked vault or a
+    /// failed write, means there is no decision and nothing may be sent.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "The marker proxy will be the only caller")
+    )]
+    pub(crate) fn release(
+        &mut self,
+        uid: u32,
+        owner: bool,
+        domain: &str,
+        keys: &[(&str, bool)],
+    ) -> Result<Result<Vec<Zeroizing<String>>, Refusal>, &'static str> {
+        let owner = self.raw_owner(owner);
+        let mut state = self.load()?;
+        let at = now()?;
+        let decision: Result<Vec<_>, _> = keys
+            .iter()
+            .map(|&(name, in_body)| {
+                state
+                    .access(uid, owner, name, at)
+                    .and_then(|entry| {
+                        if !entry.metadata.domains.iter().any(|d| d == domain) {
+                            Err("domain_not_allowed")
+                        } else if in_body && !entry.metadata.body {
+                            Err("body_not_allowed")
+                        } else {
+                            Ok(Zeroizing::new(entry.value.clone()))
+                        }
+                    })
+                    .map_err(|reason| Refusal {
+                        name: name.to_owned(),
+                        reason,
+                    })
+            })
+            .collect();
+        let event = |name: &str, reason: Option<&str>| Audit {
+            at,
+            uid,
+            op: "use".to_owned(),
+            name: Some(name.to_owned()),
+            ok: reason.is_none(),
+            domain: Some(domain.to_owned()),
+            reason: reason.map(str::to_owned),
+            count: None,
+        };
+        match &decision {
+            Ok(_) => {
+                for (name, _) in keys {
+                    state.record_use(event(name, None));
+                }
+            }
+            Err(refusal) => state.record_use(event(&refusal.name, Some(refusal.reason))),
+        }
+        self.save(&state)?;
+        Ok(decision)
     }
 }
 
@@ -667,8 +880,394 @@ mod tests {
         json!({
             "op":"put", "name":"SERVICE_TOKEN", "description":"test only",
             "project":"project-a", "mode":"trusted", "url":null,
-            "method":null, "uids":[42], "expires_at":null, "value":"fixture-canary"
+            "method":null, "uids":[42], "expires_at":null, "value":"fixture-canary",
+            "domains":[], "body":false
         })
+    }
+
+    /// Wrap an owner request in the session returned by activation or unlock.
+    fn hub(reply: &Value, request: Value) -> Value {
+        json!({"op":"hub","session":reply["session"],"request":request})
+    }
+
+    /// Convert a legacy fixture with synthetic passkey and recovery material.
+    fn activate() -> Value {
+        json!({"op":"vault_activate","id":"01".repeat(32),
+            "key":"02".repeat(32),"recovery":"03".repeat(32)})
+    }
+
+    /// Install a snapshot written by the 0.1.4 release code under its known fixture keys.
+    fn install(dir: &Path, snapshot: &[u8]) {
+        for (name, bytes) in [(DATA, snapshot), (LOCK, b"")] {
+            File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(dir.join(name))
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        }
+    }
+
+    /// Snapshots written by 0.1.4 load without any change in both storage modes, keep
+    /// their grants and history, and gain destinations only by an owner decision.
+    #[test]
+    fn state_written_by_0_1_4_loads_unchanged() {
+        const PLAIN: &str = include_str!("../tests/fixtures/vault-0.1.4.json");
+        for (snapshot, passkey) in [
+            (
+                &include_bytes!("../tests/fixtures/vault-0.1.4-legacy.bin")[..],
+                false,
+            ),
+            (
+                &include_bytes!("../tests/fixtures/vault-0.1.4-passkey.bin")[..],
+                true,
+            ),
+        ] {
+            let (dir, key) = fixture();
+            install(dir.path(), snapshot);
+            let mut vault = Vault::open(dir.path(), (!passkey).then_some(key.as_path())).unwrap();
+            let session = if passkey {
+                let unlock = json!({"op":"vault_unlock","key":"02".repeat(32)});
+                vault.apply(1, true, &unlock).unwrap()
+            } else {
+                json!({"session":null})
+            };
+            assert_eq!(
+                serde_json::to_string(&vault.load().unwrap()).unwrap(),
+                PLAIN
+            );
+            assert_eq!(disk::read(dir.path().join(DATA)).unwrap(), snapshot);
+
+            let mut owner = |req: Value| vault.apply(1, true, &hub(&session, req));
+            let rows = owner(json!({"op":"list"})).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 2);
+            for row in rows.as_array().unwrap() {
+                assert_eq!((&row["domains"], &row["body"]), (&json!([]), &json!(false)));
+            }
+            let plain: Value = serde_json::from_str(PLAIN).unwrap();
+            assert_eq!(owner(json!({"op":"audit"})).unwrap(), plain["audit"]);
+            let allow = json!({"op":"domains","name":"SERVICE_TOKEN","revision":2,
+                "domains":["api.example.com"],"body":false});
+            let keys = [("SERVICE_TOKEN", false)];
+            assert_eq!(
+                vault.release(42, false, "api.example.com", &keys).unwrap(),
+                Err(Refusal {
+                    name: "SERVICE_TOKEN".into(),
+                    reason: "domain_not_allowed"
+                })
+            );
+            vault.apply(1, true, &hub(&session, allow)).unwrap();
+            let values = vault.release(42, false, "api.example.com", &keys).unwrap();
+            assert_eq!(*values.unwrap()[0], "fixture-canary");
+            let audit = vault
+                .apply(1, true, &hub(&session, json!({"op":"audit"})))
+                .unwrap();
+            assert!(
+                audit
+                    .as_array()
+                    .unwrap()
+                    .ends_with(plain["audit"].as_array().unwrap())
+            );
+        }
+    }
+
+    /// Once a vault uses passkeys, the raw owner UID is an ordinary peer. Only a
+    /// session through the wrapper administers keys. Legacy mode keeps raw authority.
+    #[test]
+    fn raw_owner_has_no_key_authority_in_passkey_mode() {
+        let (dir, master) = fixture();
+        let mut vault = Vault::open(dir.path(), Some(&master)).unwrap();
+        let named = |name: &str, uids: Value| {
+            let mut req = put();
+            req["name"] = json!(name);
+            req["uids"] = uids;
+            req["domains"] = json!(["api.example.com"]);
+            req
+        };
+        vault.apply(1, true, &named("AGENT", json!([42]))).unwrap();
+        vault.apply(1, true, &named("OWNER", json!([1]))).unwrap();
+        let list = json!({"op":"list"});
+        let count = |rows: Value| rows.as_array().unwrap().len();
+        assert_eq!(count(vault.apply(1, true, &list).unwrap()), 2);
+        let agent_key = [("AGENT", false)];
+        assert!(
+            vault
+                .release(1, true, "api.example.com", &agent_key)
+                .unwrap()
+                .is_ok()
+        );
+        let session = vault.apply(1, true, &activate()).unwrap();
+
+        let administer = [
+            named("NEW", json!([])),
+            json!({"op":"grant","name":"AGENT","revision":1,"uids":[1]}),
+            json!({"op":"domains","name":"AGENT","revision":4,"domains":[],"body":true}),
+            json!({"op":"rotate","name":"AGENT","revision":5,"value":"new-canary"}),
+            json!({"op":"revoke","name":"AGENT","revision":6}),
+            json!({"op":"audit"}),
+        ];
+        let before = serde_json::to_value(vault.load().unwrap().entries).unwrap();
+        for req in &administer {
+            assert_eq!(vault.apply(1, true, req), Err(FORBIDDEN), "{}", req["op"]);
+        }
+        assert_eq!(
+            serde_json::to_value(vault.load().unwrap().entries).unwrap(),
+            before
+        );
+        let rows = vault.apply(1, true, &list).unwrap();
+        assert_eq!(rows, vault.apply(1, false, &list).unwrap());
+        assert_eq!(
+            (count(rows.clone()), &rows[0]["name"]),
+            (1, &json!("OWNER"))
+        );
+        let env = |name: &str| json!({"op":"env","name":name});
+        assert_eq!(vault.apply(1, true, &env("AGENT")), Err(FORBIDDEN));
+        assert_eq!(vault.apply(1, true, &env("ABSENT")), Err(FORBIDDEN));
+        assert!(vault.apply(1, true, &env("OWNER")).is_ok());
+        let refused = vault
+            .release(1, true, "api.example.com", &agent_key)
+            .unwrap();
+        assert_eq!(refused.unwrap_err().reason, FORBIDDEN);
+
+        assert_eq!(
+            count(vault.apply(1, true, &hub(&session, list.clone())).unwrap()),
+            2
+        );
+        for req in administer {
+            assert_eq!(
+                vault.apply(42, false, &hub(&session, req.clone())),
+                Err(FORBIDDEN)
+            );
+            vault.apply(1, true, &hub(&session, req)).unwrap();
+        }
+        assert!(matches!(vault.mode, Mode::Open { .. }));
+        vault
+            .apply(
+                1,
+                true,
+                &json!({"op":"vault_lock","session":session["session"]}),
+            )
+            .unwrap();
+        assert_eq!(vault.apply(1, true, &list), Err(UNAVAILABLE));
+        let locked = vault.release(1, true, "api.example.com", &[("OWNER", false)]);
+        assert_eq!(locked, Err(UNAVAILABLE));
+    }
+
+    /// Accept exact public host names only and never repair a near miss.
+    #[test]
+    fn domains_are_exact_host_names() {
+        let label = "a".repeat(63);
+        let longest = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert_eq!(longest.len(), 253);
+        for good in [
+            "api.example.com",
+            "a.b",
+            "1.2.example",
+            "xn--e1afmkfd.xn--p1ai",
+            &longest,
+        ] {
+            assert!(valid_domain(good), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "localhost",
+            "Api.example.com",
+            "api.example.com.",
+            ".example.com",
+            "a..com",
+            "*.example.com",
+            "api.example.com:443",
+            "https://api.example.com",
+            "api.example.com/x",
+            "user@example.com",
+            " api.example.com",
+            "api.example.com\n",
+            "-a.example",
+            "a-.example",
+            "a_b.example",
+            "пример.рф",
+            "127.0.0.1",
+            "127.1",
+            "1.0x7f",
+            "::1",
+            "[::1]",
+            "::ffff:127.0.0.1",
+            &format!("{label}a.example"),
+            &format!("{longest}b"),
+        ] {
+            assert!(!valid_domain(bad), "{bad}");
+        }
+        let hosts = |n: usize| (0..n).map(|i| format!("h{i}.example")).collect::<Vec<_>>();
+        assert!(valid_domains(&[]));
+        assert!(valid_domains(&hosts(32)));
+        assert!(!valid_domains(&hosts(33)));
+        assert!(!valid_domains(&["a.b".into(), "c.d".into(), "a.b".into()]));
+    }
+
+    /// Replace both destination fields together under a current revision, without
+    /// touching the value or grants, and drop defaults from storage again.
+    #[test]
+    fn destination_policy_follows_revision_rules() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
+        vault.apply(1, true, &put()).unwrap();
+        let edit = |revision: u64, domains: Value, body: Value| {
+            json!({"op":"domains","name":"SERVICE_TOKEN","revision":revision,
+                "domains":domains,"body":body})
+        };
+        let allow = edit(1, json!(["a.example", "b.example"]), json!(true));
+        assert_eq!(vault.apply(42, false, &allow), Err(FORBIDDEN));
+        assert_eq!(
+            vault.apply(1, true, &allow).unwrap(),
+            json!({"name":"SERVICE_TOKEN"})
+        );
+        assert_eq!(vault.apply(1, true, &allow), Err("conflict"));
+        for bad in [
+            edit(2, json!(["A.example"]), json!(true)),
+            edit(2, json!("a.example"), json!(true)),
+            edit(2, json!([1]), json!(true)),
+            edit(2, Value::Null, json!(true)),
+            edit(2, json!([]), json!("true")),
+            edit(2, json!([]), Value::Null),
+        ] {
+            assert_eq!(vault.apply(1, true, &bad), Err(INVALID));
+        }
+        drop(vault);
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
+        let row = vault.apply(42, false, &json!({"op":"list"})).unwrap()[0].take();
+        assert_eq!(row["domains"], json!(["a.example", "b.example"]));
+        assert_eq!(
+            (&row["body"], &row["revision"], &row["uids"]),
+            (&json!(true), &json!(2), &json!([42]))
+        );
+        vault
+            .apply(1, true, &edit(2, json!([]), json!(false)))
+            .unwrap();
+        let state = vault.load().unwrap();
+        let stored = serde_json::to_value(&state.entries[0]).unwrap();
+        assert_eq!(stored["value"], "fixture-canary");
+        assert!(stored["metadata"].get("domains").is_none());
+        assert!(stored["metadata"].get("body").is_none());
+    }
+
+    /// Release values only for live grants, listed hosts and permitted locations,
+    /// decide a multi-key request as a whole and have the record on disk first.
+    #[test]
+    fn release_checks_everything_and_records_the_outcome() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
+        for (name, value, body, uids, expires_at) in [
+            ("FIRST", "first-canary", false, json!([42]), Value::Null),
+            ("SECOND", "second-canary", true, json!([42]), Value::Null),
+            ("OTHER", "other-canary", true, json!([43]), Value::Null),
+            ("OLD", "old-canary", true, json!([42]), json!(0)),
+        ] {
+            let mut req = put();
+            req["name"] = json!(name);
+            req["value"] = json!(value);
+            req["body"] = json!(body);
+            req["uids"] = uids;
+            req["expires_at"] = expires_at;
+            req["domains"] = json!(["a.example", "b.example"]);
+            vault.apply(1, true, &req).unwrap();
+        }
+        // Read back through a second decryption, as a restarted service would.
+        let newest = |vault: &Vault| {
+            let mut row = serde_json::to_value(&vault.load().unwrap().uses[0]).unwrap();
+            row.as_object_mut().unwrap().remove("at").unwrap();
+            row
+        };
+        for (domain, keys, name, reason) in [
+            ("a.example", &[("OTHER", false)][..], "OTHER", "forbidden"),
+            ("a.example", &[("ABSENT", false)], "ABSENT", "forbidden"),
+            ("a.example", &[("OLD", false)], "OLD", "expired"),
+            (
+                "c.example",
+                &[("FIRST", false)],
+                "FIRST",
+                "domain_not_allowed",
+            ),
+            (
+                "A.example",
+                &[("FIRST", false)],
+                "FIRST",
+                "domain_not_allowed",
+            ),
+            ("a.example", &[("FIRST", true)], "FIRST", "body_not_allowed"),
+            (
+                "b.example",
+                &[("SECOND", true), ("FIRST", true)],
+                "FIRST",
+                "body_not_allowed",
+            ),
+        ] {
+            let refusal = vault.release(42, false, domain, keys).unwrap().unwrap_err();
+            assert_eq!((refusal.name.as_str(), refusal.reason), (name, reason));
+            let mut expected = json!({"uid":42,"op":"use","name":name,"ok":false,
+                "domain":domain,"reason":reason,"count":1});
+            if name == "ABSENT" {
+                expected["name"] = Value::Null;
+            }
+            if !valid_domain(domain) {
+                expected.as_object_mut().unwrap().remove("domain");
+            }
+            assert_eq!(newest(&vault), expected);
+        }
+        assert!(vault.load().unwrap().uses.iter().all(|event| !event.ok));
+
+        let both = [("SECOND", true), ("FIRST", false)];
+        let values = vault
+            .release(42, false, "b.example", &both)
+            .unwrap()
+            .unwrap();
+        assert_eq!(*values[0], "second-canary");
+        assert_eq!(*values[1], "first-canary");
+        assert_eq!(
+            newest(&vault),
+            json!({"uid":42,"op":"use","name":"FIRST","ok":true,"domain":"b.example","count":1})
+        );
+        let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
+        assert!(!audit.to_string().contains("canary"));
+
+        // An owner edit applies to the very next request.
+        let edit = json!({"op":"domains","name":"FIRST","revision":1,
+            "domains":["a.example"],"body":false});
+        vault.apply(1, true, &edit).unwrap();
+        let refusal = vault.release(42, false, "b.example", &both).unwrap();
+        assert_eq!(refusal.unwrap_err().reason, "domain_not_allowed");
+        let revoke = json!({"op":"revoke","name":"SECOND","revision":2});
+        vault.apply(1, true, &revoke).unwrap();
+        let refusal = vault.release(42, false, "a.example", &both).unwrap();
+        assert_eq!(refusal.unwrap_err().reason, "forbidden");
+    }
+
+    /// A value is never released if its record cannot be written.
+    #[test]
+    fn release_fails_closed_without_a_durable_record() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
+        let mut req = put();
+        req["domains"] = json!(["a.example"]);
+        vault.apply(1, true, &req).unwrap();
+        let marker = dir.path().join(LOCK);
+        let moved = dir.path().join("moved");
+        disk::rename(&marker, &moved).unwrap();
+        let keys = [("SERVICE_TOKEN", false)];
+        assert_eq!(
+            vault.release(42, false, "a.example", &keys),
+            Err(UNAVAILABLE)
+        );
+        assert!(vault.load().unwrap().uses.is_empty());
+        disk::rename(&moved, &marker).unwrap();
+        assert!(
+            vault
+                .release(42, false, "a.example", &keys)
+                .unwrap()
+                .is_ok()
+        );
     }
 
     /// Enforce UID grants and expiry before releasing a trusted credential.
@@ -759,6 +1358,8 @@ mod tests {
         let mut disabled = legacy["metadata"].clone();
         disabled["url"] = Value::Null;
         disabled["method"] = Value::Null;
+        disabled["domains"] = json!([]);
+        disabled["body"] = json!(false);
         assert_eq!(rows[0], disabled);
         assert!(!rows.to_string().contains("canary"));
         assert_eq!(vault.apply(42, false, &list).unwrap(), json!([rows[1]]));
@@ -775,6 +1376,7 @@ mod tests {
         for request in [
             json!({"op":"grant","name":"OLD","revision":1,"uids":[43]}),
             json!({"op":"rotate","name":"OLD","revision":1,"value":"new-canary"}),
+            json!({"op":"domains","name":"OLD","revision":1,"domains":["a.example"],"body":true}),
         ] {
             let hub = json!({"op":"hub","session":null,"request":request});
             assert_eq!(vault.apply(1, true, &hub), Err(FORBIDDEN));
@@ -782,9 +1384,7 @@ mod tests {
         assert_eq!(vault.apply(42, false, &revoke), Err(FORBIDDEN));
         let stale = json!({"op":"revoke","name":"OLD","revision":2});
         assert_eq!(vault.apply(1, true, &stale), Err("conflict"));
-        let activate = json!({"op":"vault_activate","id":"01".repeat(32),
-            "key":"02".repeat(32),"recovery":"03".repeat(32)});
-        vault.apply(1, true, &activate).unwrap();
+        vault.apply(1, true, &activate()).unwrap();
         drop(vault);
 
         let mut vault = Vault::open(dir.path(), None).unwrap();
@@ -795,19 +1395,23 @@ mod tests {
             legacy
         );
         assert_eq!(vault.apply(42, false, &old), Err(FORBIDDEN));
-        let hub = json!({"op":"hub","session":session["session"],"request":revoke});
-        vault.apply(1, true, &hub).unwrap();
+        vault.apply(1, true, &hub(&session, revoke)).unwrap();
         drop(vault);
 
         let mut vault = Vault::open(dir.path(), None).unwrap();
-        vault.apply(1, true, &unlock("03")).unwrap();
-        assert_eq!(vault.apply(1, true, &list).unwrap(), json!([rows[1]]));
-        assert_eq!(vault.apply(1, true, &old), Err("not_found"));
+        let session = vault.apply(1, true, &unlock("03")).unwrap();
+        assert_eq!(
+            vault.apply(1, true, &hub(&session, list)).unwrap(),
+            json!([rows[1]])
+        );
+        assert_eq!(vault.apply(1, true, &old), Err(FORBIDDEN));
         assert_eq!(
             vault.apply(42, false, &live).unwrap(),
             json!({"value":"live-canary"})
         );
-        let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
+        let audit = vault
+            .apply(1, true, &hub(&session, json!({"op":"audit"})))
+            .unwrap();
         assert!(!audit.to_string().contains("canary"));
         let requests: Vec<_> = audit
             .as_array()
@@ -910,6 +1514,9 @@ mod tests {
             ("uids", json!(vec![1; 65])),
             ("uids", json!(["42"])),
             ("expires_at", json!(1.5)),
+            ("domains", json!(["*.example.com"])),
+            ("domains", Value::Null),
+            ("body", json!(1)),
             ("value", json!("")),
             ("value", json!("a\nb")),
             ("value", json!("x".repeat(8193))),
@@ -956,44 +1563,169 @@ mod tests {
         );
     }
 
-    /// Persist only the latest audit events, newest first, across a restart.
+    /// Successful reads leave no trace and do not rewrite the vault.
     #[test]
-    fn audit_is_bounded_and_contains_only_event_metadata() {
+    fn successful_reads_are_not_recorded() {
         let (dir, key) = fixture();
         let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
-        let mut state = State::default();
-        for uid in 0..=200 {
-            state.record(123, uid, "list", "", true);
+        vault.apply(1, true, &put()).unwrap();
+        let path = dir.path().join(DATA);
+        let before = disk::read(&path).unwrap();
+        for (uid, owner, op) in [(1, true, "list"), (42, false, "list"), (1, true, "audit")] {
+            vault.apply(uid, owner, &json!({"op":op})).unwrap();
+        }
+        assert_eq!(disk::read(&path).unwrap(), before);
+        let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
+        assert_eq!(audit.as_array().unwrap().len(), 1);
+        assert_eq!(audit[0]["op"], "put");
+    }
+
+    /// Neither use nor refused calls by another peer displace administration, and
+    /// both logs keep only their latest records, newest first, across a restart.
+    #[test]
+    fn audit_logs_are_bounded_separately() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
+        vault.apply(1, true, &put()).unwrap();
+        let event = |at: u64, uid: u32, op: &str| Audit {
+            at,
+            uid,
+            op: op.into(),
+            name: Some("SERVICE_TOKEN".into()),
+            ok: true,
+            ..Audit::default()
+        };
+        let mut state = vault.load().unwrap();
+        for i in 0..2 * MAX_AUDIT as u32 {
+            state.record_use(event(u64::from(i), i, "use"));
+        }
+        assert_eq!((state.audit.len(), state.uses.len()), (1, MAX_AUDIT));
+        for i in 0..=MAX_AUDIT as u32 {
+            state.record_admin(event(5000, i, "grant"));
         }
         vault.save(&state).unwrap();
-        vault.apply(1, true, &put()).unwrap();
-        vault
-            .apply(
-                1,
-                true,
-                &json!({"op":"grant","name":"SERVICE_TOKEN","revision":1,"uids":[]}),
-            )
-            .unwrap();
+
+        // Refused administration by another peer goes to the log peers can fill.
+        let revoke = json!({"op":"revoke","name":"SERVICE_TOKEN","revision":1});
         for name in ["SERVICE_TOKEN", "invalid-canary"] {
             assert!(
                 vault
-                    .apply(42, false, &json!({"op":"env","name":name}))
+                    .apply(43, false, &json!({"op":"env","name":name}))
                     .is_err()
             );
+        }
+        for _ in 0..2 {
+            assert_eq!(vault.apply(42, false, &revoke), Err(FORBIDDEN));
         }
         drop(vault);
         let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
         let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
-        assert_eq!(audit.as_array().unwrap().len(), MAX_AUDIT);
-        assert!(audit[0]["name"].is_null());
-        assert_eq!(
-            audit[1],
-            json!({"at":audit[1]["at"],"uid":42,"op":"env","name":"SERVICE_TOKEN","ok":false})
+        let rows = audit.as_array().unwrap();
+        assert_eq!(rows.len(), 2 * MAX_AUDIT);
+        assert!(
+            rows.windows(2)
+                .all(|p| p[0]["at"].as_u64() >= p[1]["at"].as_u64())
         );
-        assert_eq!(audit[2]["op"], "grant");
-        assert_eq!(audit[3]["op"], "put");
-        assert_eq!(audit[4]["uid"], 200);
+        assert_eq!(
+            rows[0],
+            json!({"at":rows[0]["at"],"uid":42,"op":"revoke","name":null,"ok":false,
+                "reason":"forbidden","count":2})
+        );
+        assert_eq!(rows[1]["reason"], "invalid_request");
+        assert!(rows[1]["name"].is_null());
+        assert_eq!(
+            rows[2],
+            json!({"at":rows[2]["at"],"uid":43,"op":"env","name":"SERVICE_TOKEN","ok":false,
+                "reason":"forbidden","count":1})
+        );
+        assert_eq!(
+            rows[3],
+            json!({"at":5000,"uid":MAX_AUDIT,"op":"grant","name":"SERVICE_TOKEN","ok":true})
+        );
         assert!(!audit.to_string().contains("canary"));
+    }
+
+    /// Only neighbours with the same peer, key, host and outcome share a record.
+    #[test]
+    fn repeated_use_collapses_into_a_count() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
+        let mut req = put();
+        req["domains"] = json!(["a.example", "b.example"]);
+        vault.apply(1, true, &req).unwrap();
+        for domain in [
+            "a.example",
+            "a.example",
+            "a.example",
+            "b.example",
+            "a.example",
+        ] {
+            let keys = [("SERVICE_TOKEN", false)];
+            assert!(vault.release(42, false, domain, &keys).unwrap().is_ok());
+        }
+        let mut state = vault.load().unwrap();
+        let counts: Vec<_> = state
+            .uses
+            .iter()
+            .map(|e| (e.domain.as_deref(), e.count))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                (Some("a.example"), Some(1)),
+                (Some("b.example"), Some(1)),
+                (Some("a.example"), Some(3))
+            ]
+        );
+        let latest = Audit {
+            at: u64::MAX,
+            uid: 42,
+            op: "use".into(),
+            name: Some("SERVICE_TOKEN".into()),
+            ok: true,
+            domain: Some("a.example".into()),
+            ..Audit::default()
+        };
+        state.record_use(latest);
+        assert_eq!((state.uses[0].at, state.uses[0].count), (u64::MAX, Some(2)));
+        assert_eq!(state.uses.len(), 3);
+    }
+
+    /// The largest possible logs fit both one wire reply and their reserved storage.
+    #[test]
+    fn full_audit_fits_the_wire_and_the_file() {
+        let (dir, key) = fixture();
+        let mut vault = Vault::open(dir.path(), Some(&key)).unwrap();
+        let label = "a".repeat(63);
+        let domain = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert!(valid_domain(&domain));
+        let event = |op: &str| Audit {
+            at: u64::MAX,
+            uid: u32::MAX,
+            op: op.into(),
+            name: Some("A".repeat(64)),
+            ok: false,
+            ..Audit::default()
+        };
+        let state = State {
+            revision: MAX_REVISION,
+            entries: Vec::new(),
+            audit: (0..MAX_AUDIT).map(|_| event("domains")).collect(),
+            uses: (0..MAX_AUDIT)
+                .map(|_| Audit {
+                    domain: Some(domain.clone()),
+                    reason: Some("domain_not_allowed".into()),
+                    count: Some(u64::MAX),
+                    ..event("use")
+                })
+                .collect(),
+        };
+        let stored = serde_json::to_vec(&state).unwrap().len();
+        assert!(stored + 4096 < MAX_FILE - MAX_ENTRIES_BYTES);
+        vault.save(&state).unwrap();
+        let audit = vault.apply(1, true, &json!({"op":"audit"})).unwrap();
+        assert_eq!(audit.as_array().unwrap().len(), 2 * MAX_AUDIT);
+        assert!(serde_json::to_vec(&audit).unwrap().len() + 32 < 1024 * 1024);
     }
 
     /// Exercise the lock and authenticated snapshot against actual private files.
@@ -1327,8 +2059,8 @@ mod tests {
             assert_eq!(disk::read(&path).unwrap(), damaged);
         }
         disk::write(&path, bytes).unwrap();
-        vault.apply(1, true, &unlock).unwrap();
-        vault.apply(1, true, &put()).unwrap();
+        let session = vault.apply(1, true, &unlock).unwrap();
+        vault.apply(1, true, &hub(&session, put())).unwrap();
     }
 
     /// Only the vault creates the last directory component, with exact private permissions.

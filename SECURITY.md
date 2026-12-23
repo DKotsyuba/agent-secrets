@@ -2,10 +2,11 @@
 
 Agent Secrets assumes a trusted Linux host administrator, a dedicated service
 account and a trusted configured owner. The kernel supplies local peer UIDs.
-The service checks the owner UID for administration and checks each key's UID
-grants for agent access. Socket filesystem permissions limit who can reach the
-service. Processes sharing a Linux UID act as one principal across all project
-labels. Software running as the owner can administer the service.
+The service checks each key's UID grants for access. Key administration needs
+the owner UID and, in passkey mode, a valid owner session. Socket filesystem
+permissions limit who can reach the service. Processes sharing a Linux UID act
+as one principal across all project labels. In legacy mode, and during setup,
+software running as the owner can administer the service.
 
 Fresh service startup leaves the vault uninitialized and locked. The daemon
 issues setup codes only to the configured owner UID over the Unix socket.

@@ -165,6 +165,20 @@ Leaf certificates carry AKI, SKI, key usage, server auth and the exact DNS name.
   concurrent proxied connections, header size and every buffer. Do not hold the
   vault lock during network I/O.
 
+## Decisions after part 1
+
+- One durable vault write per proxied request that uses a key is accepted.
+  Run it off the async executor so that streams of other requests keep moving.
+- Collapse a use record into an identical one from the last five minutes, not
+  only into the newest, and move it to the front. Two busy keys must not flush
+  the log.
+- Refused administration by callers without owner authority stays in the use log.
+- Listed domains may resolve to any address. The owner chose the host, and the
+  upstream certificate must still verify against the system roots.
+- Masking needs a separate internal read of the values of the run's keys that is
+  not recorded as a use. It never leaves the process. Values used by a request
+  stay masked in its response even if the key is rotated or revoked meanwhile.
+
 ## Tests that must exist
 
 Unit fixtures with fake values only, no external network. A local TLS upstream

@@ -34,8 +34,9 @@ the installed unit.
 
 After setting up and opening the vault, run
 `agent-secrets list` to see accessible metadata. The CLI and MCP use the
-system socket and configured service UID by default. This owner example creates
-a key and grants it to the example UID `2001`. Replace the UID with the
+system socket and configured service UID by default. In passkey mode the owner
+administers keys in Hub. In legacy mode the owner can also use the CLI. This
+example creates a key and grants it to the example UID `2001`. Replace the UID with the
 intended account's numeric UID. Supply the value from an owner-private file
 through stdin.
 

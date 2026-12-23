@@ -80,7 +80,7 @@ enum Commands {
     Init,
     /// List visible metadata. Legacy protected entries are disabled and can only be revoked.
     List,
-    /// Read the owner-only audit log.
+    /// Read the owner-only administration and use records.
     Audit,
     /// Create a trusted secret using a value read from piped stdin.
     Put {
@@ -97,6 +97,12 @@ enum Commands {
         uids: Vec<u32>,
         #[arg(long)]
         expires_at: Option<u64>,
+        /// Allow an exact lowercase host name. Repeat for more hosts.
+        #[arg(long = "domain", value_name = "HOST")]
+        domains: Vec<String>,
+        /// Also allow the value in request bodies and WebSocket messages.
+        #[arg(long)]
+        body: bool,
     },
     /// Replace a secret value read from piped stdin at a known revision.
     Rotate {
@@ -120,6 +126,20 @@ enum Commands {
         revision: u64,
         #[arg(long = "uid")]
         uids: Vec<u32>,
+    },
+    /// Replace the allowed hosts and the body permission at a known revision. Omit
+    /// all hosts to allow none, and omit --body to withdraw that permission.
+    Domains {
+        #[arg(value_parser = parse_name)]
+        name: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(..=9_007_199_254_740_991))]
+        revision: u64,
+        /// Allow an exact lowercase host name. Repeat for more hosts.
+        #[arg(long = "domain", value_name = "HOST")]
+        domains: Vec<String>,
+        /// Also allow the value in request bodies and WebSocket messages.
+        #[arg(long)]
+        body: bool,
     },
     /// Give a trusted child process the actual secret values in its environment.
     ///
@@ -411,10 +431,13 @@ async fn main() -> ExitCode {
             mode,
             uids,
             expires_at,
+            domains,
+            body,
         } => service_cli(read_secret().map(|value| {
             let mut req = json!({
                 "op":"put", "name":name, "description":description, "project":project, "mode":mode,
-                "url":null, "method":null, "uids":uids, "expires_at":expires_at
+                "url":null, "method":null, "uids":uids, "expires_at":expires_at,
+                "domains":domains, "body":body
             });
             req["value"] = Value::String(value);
             req
@@ -439,6 +462,17 @@ async fn main() -> ExitCode {
             service_cli(Ok(
                 json!({"op":"grant", "name":name, "revision":revision, "uids":uids}),
             ))
+            .await
+        }
+        Commands::Domains {
+            name,
+            revision,
+            domains,
+            body,
+        } => {
+            service_cli(Ok(json!({
+                "op":"domains", "name":name, "revision":revision, "domains":domains, "body":body
+            })))
             .await
         }
         Commands::Run { secrets, command } => match run_trusted(secrets, command).await {

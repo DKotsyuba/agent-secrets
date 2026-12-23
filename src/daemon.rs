@@ -28,7 +28,7 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::vault::{Vault, hub_request, trusted_put, valid_code, valid_hex};
+use crate::vault::{Vault, destinations, hub_request, trusted_put, valid_code, valid_hex};
 
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 32;
@@ -209,7 +209,7 @@ struct RequestObject(Map<String, Value>);
 
 impl<'de> Deserialize<'de> for RequestObject {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        /// Reject duplicate keys before filling optional legacy put fields.
+        /// Reject duplicate keys before filling optional put fields.
         struct UniqueFields;
 
         impl<'de> Visitor<'de> for UniqueFields {
@@ -232,11 +232,16 @@ impl<'de> Deserialize<'de> for RequestObject {
                     };
                     fields.insert(key, value);
                 }
-                // The old wire shape required these two nulls. Keep one shape
-                // for validation and dispatch, including inside the Hub wrapper.
+                // The old wire shape required two nulls and had no destination
+                // policy. Keep one shape for validation and dispatch, including
+                // inside the Hub wrapper.
                 if fields.get("op").and_then(Value::as_str) == Some("put") {
                     fields.entry("url").or_insert(Value::Null);
                     fields.entry("method").or_insert(Value::Null);
+                    fields
+                        .entry("domains")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    fields.entry("body").or_insert(Value::Bool(false));
                 }
                 Ok(RequestObject(fields))
             }
@@ -263,6 +268,7 @@ fn validate_request(req: &Value) -> Result<(), Code> {
         Some("env") => &["name"],
         Some("rotate") => &["name", "revision", "value"],
         Some("grant") => &["name", "revision", "uids"],
+        Some("domains") => &["name", "revision", "domains", "body"],
         Some("revoke") => &["name", "revision"],
         Some("put") => &[
             "name",
@@ -274,6 +280,8 @@ fn validate_request(req: &Value) -> Result<(), Code> {
             "uids",
             "expires_at",
             "value",
+            "domains",
+            "body",
         ],
         _ => return Err("invalid_request"),
     };
@@ -315,6 +323,9 @@ fn validate_request(req: &Value) -> Result<(), Code> {
     }
     if fields.contains_key("uids") && !valid_uids(&req["uids"]) {
         return Err("invalid_request");
+    }
+    if fields.contains_key("domains") {
+        destinations(req)?;
     }
     if req["op"] == "put" {
         validate_put(req)?;
@@ -449,6 +460,10 @@ mod tests {
             b"{\"op\":\"request\",\"name\":\"KEY\",\"body\":null}\n",
             b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":1,\"uids\":[4294967296]}\n",
             b"{\"op\":\"grant\",\"name\":\"KEY\",\"revision\":9007199254740992,\"uids\":[]}\n",
+            b"{\"op\":\"domains\",\"name\":\"KEY\",\"revision\":1,\"domains\":[]}\n",
+            b"{\"op\":\"domains\",\"name\":\"KEY\",\"revision\":1,\"domains\":[\"A.example\"],\"body\":true}\n",
+            b"{\"op\":\"domains\",\"name\":\"KEY\",\"revision\":1,\"domains\":[],\"body\":null}\n",
+            b"{\"op\":\"use\",\"name\":\"KEY\",\"domain\":\"a.example\"}\n",
             b"{\"op\":\"hub\",\"request\":{\"op\":\"list\"}}\n",
             b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"list\",\"op\":\"audit\"}}\n",
             b"{\"op\":\"hub\",\"session\":null,\"request\":{\"op\":\"env\",\"name\":\"KEY\"}}\n",
@@ -477,17 +492,29 @@ mod tests {
         )
         .await?;
         assert_eq!(grant["uids"], json!([42]));
+        let policy = json!({"op":"domains","name":"KEY","revision":1,
+            "domains":["a.example"],"body":true});
+        for request in [
+            policy.clone(),
+            json!({"op":"hub","session":null,"request":policy}),
+        ] {
+            let frame = format!("{request}\n");
+            assert_eq!(read_request(frame.as_bytes()).await?, request);
+        }
         Ok(())
     }
 
     /// Check new and compatible put frames at both strict wire boundaries.
     #[tokio::test]
-    async fn puts_allow_only_trusted_with_absent_or_null_endpoints() -> Result<(), Code> {
+    async fn puts_allow_only_trusted_and_fill_optional_fields() -> Result<(), Code> {
         let put = json!({"op":"put","name":"KEY","description":"","project":null,
             "mode":"trusted","uids":[],"expires_at":null,"value":"test-only"});
         let mut compatible = put.clone();
         compatible["url"] = Value::Null;
         compatible["method"] = Value::Null;
+        let mut complete = compatible.clone();
+        complete["domains"] = json!([]);
+        complete["body"] = json!(false);
         for wrapped in [false, true] {
             let frame = |req: &Value| {
                 if wrapped {
@@ -496,14 +523,14 @@ mod tests {
                     format!("{req}\n")
                 }
             };
-            for req in [&put, &compatible] {
+            for req in [&put, &compatible, &complete] {
                 let parsed = read_request(frame(req).as_bytes()).await?;
                 let inner = if wrapped {
                     hub_request(&parsed)?
                 } else {
                     &parsed
                 };
-                assert_eq!(inner, &compatible);
+                assert_eq!(inner, &complete);
             }
             for (key, value) in [
                 ("url", json!("https://example.invalid")),
@@ -511,6 +538,9 @@ mod tests {
                 ("mode", json!("protected")),
                 ("mode", Value::Null),
                 ("unknown", Value::Null),
+                ("domains", Value::Null),
+                ("domains", json!(["a.example", "a.example"])),
+                ("body", Value::Null),
             ] {
                 let mut bad = put.clone();
                 bad[key] = value;

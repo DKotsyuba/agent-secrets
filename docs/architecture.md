@@ -8,22 +8,49 @@ ongoing administration.
 
 ## Authorization
 
-The service reads the caller UID from kernel peer credentials. The configured
-owner UID can administer keys and read the audit trail. For other callers,
-list and use of trusted keys are scoped to the UIDs granted on each key.
-An empty grant list limits access to the owner. Every process under
+The service reads the caller UID from kernel peer credentials. List and use of
+trusted keys are scoped to the UIDs granted on each key. Every process under
 a given UID has the same authority, across all projects.
+
+Owner authority over keys means listing every key, administering keys and
+reading the audit. How the configured owner UID obtains it depends on the
+vault mode:
+
+- In passkey mode it needs a valid owner session through the `hub` wrapper.
+  Without one, the owner UID is an ordinary caller. It lists and uses only keys
+  granted to it, and `put`, `rotate`, `grant`, `domains`, `revoke` and `audit`
+  return `forbidden`. An agent running under the owner UID therefore has no
+  more access than its grants.
+- In legacy mode the owner UID itself has that authority, and it can use any
+  trusted key. An empty grant list then limits use to the owner.
 
 A key name is globally unique and matches `[A-Z][A-Z0-9_]{0,63}`. The
 optional project slug is an organizational label. New keys are trusted.
-Grant edits change UIDs only. Rotation changes the value only. A stale
-revision cannot overwrite a concurrent change.
+Grant edits change UIDs only. Rotation changes the value only. A `domains`
+edit replaces the destination policy only. A stale revision cannot overwrite a
+concurrent change.
+
+The destination policy of a key consists of two fields:
+
+- `domains` lists the exact hosts the value may be sent to, at most 32. Each is
+  a lowercase ASCII DNS name of at most 253 bytes with at least one dot and a
+  last label that starts with a letter. International names use punycode.
+  Ports, wildcards, IP addresses, trailing dots, duplicates and other
+  spellings are refused without normalization. An empty list permits no
+  destination.
+- `body` also permits the value in request bodies and client WebSocket
+  messages. It defaults to false.
+
+The vault checks this policy in an internal call for the marker proxy, which
+is not available yet. The call decides all keys of one request together,
+releases values only after their use is durably recorded and releases nothing
+if one key is refused. The policy does not restrict `env` or `run`.
 
 Trusted use delivers the actual value to the CLI runner for injection into
 the child process environment. The process can pass it on or disclose it.
 Legacy protected records remain encrypted and reserve their names until
-revoked. They are disabled for all UIDs, including the owner. Only the owner
-can list their redacted metadata or revoke them.
+revoked. They are disabled for all UIDs, including the owner. Only a caller with
+owner authority can list their redacted metadata or revoke them.
 
 The CLI and MCP verify the server UID. With both environment overrides omitted,
 they use `/run/agent-secrets/secrets.sock` and the numeric UID in the root-owned
@@ -43,29 +70,47 @@ and `expired`.
 | --- | --- | --- | --- |
 | `list` | None | Array of visible metadata records | Caller-scoped |
 | `audit` | None | Newest-first audit array | Owner |
-| `put` | `name`, `description`, `project`, `mode`, `uids`, `expires_at`, string `value` | `{"name":string}` | Owner |
+| `put` | `name`, `description`, `project`, `mode`, `uids`, `expires_at`, string `value`, optional `domains` and `body` | `{"name":string}` | Owner |
 | `rotate` | `name`, `revision`, string `value` | `{"name":string}` | Owner |
 | `grant` | `name`, `revision`, array `uids` | `{"name":string}` | Owner |
+| `domains` | `name`, `revision`, array `domains`, boolean `body` | `{"name":string}` | Owner |
 | `revoke` | `name`, `revision` | `{"name":string}` | Owner |
 | `env` | `name` | `{"value":string}` | Trusted key, permitted UID |
+
+"Owner" means owner authority as defined above: the `hub` wrapper with a session
+in passkey mode, the owner UID in legacy mode.
 
 Every metadata record includes `name` and `description` as strings,
 `project` as a slug or null, `mode` as `trusted` or legacy `protected`,
 `uids` as an array of numeric Unix UIDs, `expires_at` as Unix seconds or
-null and `revision` as an unsigned integer in the JavaScript safe integer
-range. The compatibility fields `url` and `method` are null or absent.
+null, `revision` as an unsigned integer in the JavaScript safe integer
+range, `domains` as an array of host names and `body` as a boolean. The compatibility fields `url` and `method` are null or absent.
 The Unix `put` operation accepts only `mode: "trusted"` and rejects unknown
 fields. It accepts omitted or null `url` and `method` for compatibility.
 `put` creates a new key and returns `conflict` on a duplicate, including
 a disabled legacy record with that name.
 `grant` replaces the grant list, including clearing it with `[]`, and
 increments the revision under the same limits as other revision changes.
+`domains` replaces both destination fields under the same rules.
 `revoke` removes the key immediately for subsequent operations.
 
 Every audit entry contains numeric Unix seconds `at`, numeric `uid`, string
-`op`, `name` as a string or null, and boolean `ok`. Audit records grant
-changes and excludes values and request payloads. Valid historical
-`request` audit entries remain readable.
+`op`, `name` as a string or null, and boolean `ok`. The audit excludes values
+and request payloads. Successful `list` and `audit` calls are not recorded and
+do not rewrite the vault. The service keeps two logs of 1000 records each:
+
+- The administrative log holds operations that ran with owner authority.
+- The use log holds every use of a key and every call refused for lack of owner
+  authority. Callers cannot displace administrative records with either.
+
+Use log entries add `count`, a fixed `reason` code when `ok` is false, and
+`domain` when a valid host was involved. Consecutive entries that differ only
+in time become one with the latest time and the total `count`. The reply
+merges both logs by time. The order of entries from different logs within the
+same second is not significant. Entries written before these logs were split
+stay in the administrative log without the added fields, and historical
+`request` entries remain readable. The largest possible reply fits the wire
+limit.
 
 ## Client boundaries
 
@@ -85,8 +130,9 @@ receives the actual values and runs with the caller's authority.
 
 The authoritative MCP registry is `src/tools/mod.rs` and `schemas/tools.json`
 is its exported snapshot. MCP exposes `get_status` and `list_secrets`.
-Grant replacement, other owner operations and trusted value retrieval are
-unavailable over MCP. The adapter renders bounded typed
+Owner operations and trusted value retrieval are unavailable over MCP.
+`list_secrets` shows the allowed hosts and body permission of each trusted key.
+It shows only the number of hosts if the names exceed 96 bytes. The adapter renders bounded typed
 views with strict embedded MiniJinja under the
 [MCP response standard](MCP_RESPONSE_STANDARD.md), with protocol traffic only
 on stdout.
@@ -95,8 +141,8 @@ on stdout.
 
 Agent Secrets owns the vault and enforces credential grants. Hub is the owner
 UI and transport. All operations below require the configured owner peer UID
-on the Unix socket. The existing direct CLI and agent operations retain their
-UID checks while the vault is open.
+on the Unix socket. Direct CLI and agent operations follow the
+[authorization rules](#authorization) while the vault is open.
 
 On a clean state directory, omitting `--key-file` starts the service in
 uninitialized mode, locked across restarts and without vault keys on disk.
@@ -166,12 +212,13 @@ with the body unchanged. It adds a top-level `ticket` from the header to
 `vault_setup`, and a top-level `session` to the session-authenticated vault
 operations.
 For `list`, `audit`, `put`, `grant`, `rotate` and `revoke`, Hub sends
-`{"op":"hub","session":string|null,"request":object}`. The HTTP `put` body
+`{"op":"hub","session":string|null,"request":object}`. The daemon also accepts
+`domains` in this wrapper. The HTTP `put` body
 accepts an omitted `mode` or `mode: "trusted"` and rejects endpoint options.
 Hub normalizes it to the Unix `put` request with `mode: "trusted"`. Hub
 sends a null session only after verifying the legacy
 static token against the private owner token file. The daemon allows only
-those six inner operations and checks mode and session atomically under the
+those seven inner operations and checks mode and session atomically under the
 same vault lock before dispatch. During rollout, Hub accepts list replies
 from older daemons with endpoint fields and omits the endpoint details
 from its response. For disabled legacy keys the panel offers revocation only.

@@ -272,7 +272,13 @@ async fn mcp_service_tools() {
             json!({
                 "name": format!("KEY_{n:02}"), "description":"Untrusted\nlabel",
                 "project":null,"mode":if n == 17 { "protected" } else { "trusted" },
-                "url":null,"method":null,"uids":[],"expires_at":(n == 17).then_some(0),"revision":1
+                "url":null,"method":null,"uids":[],"expires_at":(n == 17).then_some(0),"revision":1,
+                "domains":match n {
+                    0 => vec!["api.example.com".to_owned(), "b.example".to_owned()],
+                    1 => (0..32).map(|i| format!("host-{i}.example.com")).collect(),
+                    _ => Vec::new(),
+                },
+                "body":n == 0
             })
         })
         .collect::<Vec<_>>();
@@ -296,9 +302,16 @@ async fn mcp_service_tools() {
             let page = first["content"][0]["text"].as_str().unwrap();
             assert_eq!(first["isError"], false, "{page}");
             assert!(
-                page.contains("KEY_00 | trusted | \"Untrusted\\nlabel\""),
+                page.contains(
+                    "KEY_00 | trusted | domains=api.example.com,b.example | body | \"Untrusted\\nlabel\"\n"
+                ),
                 "{page}"
             );
+            assert!(
+                page.contains("KEY_01 | trusted | domains=[32 omitted] | \"Untrusted"),
+                "{page}"
+            );
+            assert!(page.contains("KEY_02 | trusted | domains=none | \"Untrusted"));
             assert!(page.contains("Next page: list_secrets after=KEY_15"));
             assert!(!page.contains("KEY_16"));
             let second = client
@@ -311,10 +324,12 @@ async fn mcp_service_tools() {
             let second = serde_json::to_value(second).unwrap();
             let page = second["content"][0]["text"].as_str().unwrap();
             assert_eq!(second["isError"], false, "{page}");
-            assert!(page.contains("KEY_17 | protected (disabled) | expires_at=0"));
+            assert!(page.contains("KEY_17 | protected (disabled) | expires_at=0 | \"Untrusted"));
             assert!(!page.contains("KEY_15"));
             assert!(!page.contains("Next page"));
-            for tool in ["env", "grant", "rotate", "put", "revoke", "audit"] {
+            for tool in [
+                "env", "grant", "domains", "rotate", "put", "revoke", "audit",
+            ] {
                 assert!(
                     client
                         .call_tool(CallToolRequestParams::new(tool))
@@ -354,6 +369,15 @@ async fn cli_grants_and_trusted_runner() {
                 (
                     json!({"op":"grant","name":"KEY","revision":3,"uids":[]}),
                     json!({"ok":false,"error":"conflict"}),
+                ),
+                (
+                    json!({"op":"domains","name":"KEY","revision":4,
+                        "domains":["api.example.com","b.example"],"body":true}),
+                    json!({"ok":true,"data":{"name":"KEY"}}),
+                ),
+                (
+                    json!({"op":"domains","name":"KEY","revision":5,"domains":[],"body":false}),
+                    json!({"ok":true,"data":{"name":"KEY"}}),
                 ),
                 (json!({"op":"list"}), json!({"ok":true,"data":[]})),
                 (json!({"op":"audit"}), json!({"ok":true,"data":[]})),
@@ -395,6 +419,23 @@ async fn cli_grants_and_trusted_runner() {
             assert!(!stale.status.success());
             assert!(stale.stdout.is_empty());
             assert_eq!(stale.stderr, b"conflict\n");
+            for args in [
+                &[
+                    "domains",
+                    "KEY",
+                    "--revision",
+                    "4",
+                    "--domain",
+                    "api.example.com",
+                    "--domain",
+                    "b.example",
+                    "--body",
+                ][..],
+                &["domains", "KEY", "--revision", "5"],
+            ] {
+                let output = fixture_command(&path).args(args).output().await.unwrap();
+                assert!(output.status.success());
+            }
             for command in ["list", "audit"] {
                 let output = fixture_command(&path).arg(command).output().await.unwrap();
                 assert!(output.status.success());

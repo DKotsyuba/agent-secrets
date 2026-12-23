@@ -145,7 +145,7 @@ fn lowercase_hex(text: &str) -> bool {
 pub(crate) fn hub_request(req: &Value) -> Result<&Value, &'static str> {
     let inner = req.get("request").ok_or(INVALID)?;
     match inner["op"].as_str() {
-        Some("list" | "audit" | "put" | "grant" | "rotate" | "revoke") => Ok(inner),
+        Some("list" | "audit" | "put" | "grant" | "domains" | "rotate" | "revoke") => Ok(inner),
         _ => Err(INVALID),
     }
 }
@@ -177,7 +177,8 @@ impl Vault {
             }
             _ => return Err(FORBIDDEN),
         }
-        self.apply(uid, true, hub_request(req)?)
+        let inner = hub_request(req)?;
+        self.operate(uid, true, field(inner, "op")?, inner)
     }
 
     /// Dispatch validated owner control requests without changing credential grants.
