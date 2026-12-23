@@ -11,7 +11,8 @@ The standalone owner flow uses the CLI and Hub. It requires no agent or MCP
 registration.
 
 1. Have the host administrator place the Linux binary at
-   `/usr/local/bin/agent-secrets` and review
+   `/usr/local/bin/agent-secrets` as described in [install](delivery.md#install)
+   and review
    [the systemd unit](../packaging/agent-secrets.service). The example assumes
    the dedicated service account `agent-secrets` and an existing
    `agent-run` group. For standalone setup, have the administrator create a
