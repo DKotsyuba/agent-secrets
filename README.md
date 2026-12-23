@@ -20,7 +20,7 @@ curl -fsSL https://github.com/DKotsyuba/agent-secrets/releases/download/v0.2.1/i
 
 You should see `agent-secrets 0.2.1`. The installer verifies checksums. It starts no service and changes no system settings.
 
-Keys live in a system service under its own account, which a host administrator sets up once. Follow [service setup](docs/operations.md#service-setup). Passkey setup and key administration need Agent Hub 0.4.60 or newer, which is not in the public Hub releases yet.
+Keys live in a system service under its own account, which a host administrator sets up once. Follow [service setup](docs/operations.md#service-setup). Passkey setup and key administration need [Agent Hub](https://github.com/DKotsyuba/agent-hub/releases/tag/v0.4.60) 0.4.60 or newer.
 
 With the service running and a key granted to your account, use it without seeing it:
 
