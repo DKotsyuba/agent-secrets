@@ -98,7 +98,8 @@ enum Commands {
         uids: Vec<u32>,
         #[arg(long)]
         expires_at: Option<u64>,
-        /// Allow an exact lowercase host name. Repeat for more hosts.
+        /// Allow a lowercase host name, or `*.` and a name for every host one label
+        /// below it. Repeat for more hosts.
         #[arg(long = "domain", value_name = "HOST")]
         domains: Vec<String>,
         /// Also allow the value in request bodies and WebSocket messages.
@@ -135,7 +136,8 @@ enum Commands {
         name: String,
         #[arg(long, value_parser = clap::value_parser!(u64).range(..=9_007_199_254_740_991))]
         revision: u64,
-        /// Allow an exact lowercase host name. Repeat for more hosts.
+        /// Allow a lowercase host name, or `*.` and a name for every host one label
+        /// below it. Repeat for more hosts.
         #[arg(long = "domain", value_name = "HOST")]
         domains: Vec<String>,
         /// Also allow the value in request bodies and WebSocket messages.

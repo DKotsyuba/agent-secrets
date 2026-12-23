@@ -10,7 +10,7 @@ mod websocket;
 
 use crate::{
     daemon::{Code, SharedVault, reply, with_vault},
-    vault::{Refusal, RunKey, Vault},
+    vault::{Refusal, RunKey, Vault, allows},
 };
 use base64::{
     Engine,
@@ -34,7 +34,7 @@ use rcgen::{
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     convert::Infallible,
     io,
     pin::Pin,
@@ -183,9 +183,9 @@ struct Run {
     owner: bool,
     names: Vec<String>,
     markers: Vec<String>,
-    /// Hosts that any key allowed when the run opened. Others cannot be named, so
-    /// that invented hosts leave no trace in the audit.
-    hosts: HashSet<String>,
+    /// Allowed hosts of every key when the run opened. A host outside them leaves
+    /// no trace in the audit.
+    hosts: Vec<String>,
     closed: watch::Sender<bool>,
 }
 
@@ -327,7 +327,7 @@ impl Proxy {
         for _ in &names {
             markers.push(text::marker(&random()?));
         }
-        let hosts = domains.iter().flatten().cloned().collect();
+        let hosts = domains.concat();
         let id: String = random()?.iter().map(|b| format!("{b:02x}")).collect();
         let keys: Vec<_> = names
             .iter()
@@ -359,7 +359,7 @@ impl Proxy {
         let run = req["run"].as_str().unwrap_or_default();
         let run = locked(&self.runs).get(run).cloned();
         let host = req["host"].as_str().unwrap_or_default().to_owned();
-        let Some(run) = run.filter(|run| run.uid == uid && run.hosts.contains(&host)) else {
+        let Some(run) = run.filter(|run| run.uid == uid && allows(&run.hosts, &host)) else {
             let _ = reply(&mut stream, Err("forbidden")).await;
             return;
         };
@@ -592,7 +592,7 @@ impl Relay {
         let mut locks = self.proxy.locks.clone();
         locks.mark_unchanged();
         let keys = self.inspect().await?;
-        let here = |key: &RunKey| key.domains.contains(&self.host);
+        let here = |key: &RunKey| allows(&key.domains, &self.host);
 
         let mut headers = parts.headers;
         strip(&mut headers);

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.2.1
+
+### Added
+
+- A wildcard such as `*.example.com` in the allowed hosts of a key. It covers every
+  host exactly one label below the name. A vault with a wildcard does not load in
+  0.2.0, and Agent Hub needs 0.4.60 to show it.
+
 ## 0.2.0
 
 ### Added

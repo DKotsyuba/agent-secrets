@@ -101,13 +101,27 @@ pub(crate) fn valid_domain(domain: &str) -> bool {
         })
 }
 
-/// Accept a bounded list of unique host names. An empty list permits no use.
+/// Accept an exact host name, or `*.` before one that has at least one dot itself.
+/// The star stands for exactly one label, as in certificates.
+fn valid_rule(rule: &str) -> bool {
+    rule.len() <= 253 && valid_domain(rule.strip_prefix("*.").unwrap_or(rule))
+}
+
+/// Whether a list of allowed hosts covers an exact host name.
+pub(crate) fn allows(rules: &[String], host: &str) -> bool {
+    let parent = host.split_once('.').map(|(_, parent)| parent);
+    rules
+        .iter()
+        .any(|rule| rule == host || rule.strip_prefix("*.").is_some_and(|p| Some(p) == parent))
+}
+
+/// Accept a bounded list of unique allowed hosts. An empty list permits no use.
 pub(crate) fn valid_domains(domains: &[String]) -> bool {
     domains.len() <= MAX_DOMAINS
         && domains
             .iter()
             .enumerate()
-            .all(|(i, domain)| valid_domain(domain) && !domains[..i].contains(domain))
+            .all(|(i, domain)| valid_rule(domain) && !domains[..i].contains(domain))
 }
 
 /// Read the complete destination policy without normalizing any host name.
@@ -831,7 +845,7 @@ impl Vault {
                 state
                     .access(uid, owner, name, at)
                     .and_then(|entry| {
-                        if !entry.metadata.domains.iter().any(|d| d == domain) {
+                        if !allows(&entry.metadata.domains, domain) {
                             Err("domain_not_allowed")
                         } else if in_body && !entry.metadata.body {
                             Err("body_not_allowed")
@@ -1166,6 +1180,48 @@ mod tests {
         assert_eq!(vault.apply(1, true, &list), Err(UNAVAILABLE));
         let locked = vault.release(1, true, "api.example.com", &[("OWNER", false)], Ok);
         assert_eq!(locked, Err(UNAVAILABLE));
+    }
+
+    /// A star covers one label below a name that has a dot itself, and nothing else.
+    #[test]
+    fn wildcards_cover_one_label() {
+        let accepts = |rule: &str| valid_domains(&[rule.to_owned()]);
+        assert!(accepts("*.example.com") && accepts("*.eu.example.com"));
+        let long = format!("*.{0}.{0}.{0}.{1}", "a".repeat(63), "b".repeat(60));
+        assert!(!accepts(&long), "{}", long.len());
+        for bad in [
+            "*",
+            "*.",
+            "*.com",
+            "*example.com",
+            "api*.example.com",
+            "api.*.com",
+            "*.*.example.com",
+            "**.example.com",
+            "*.Example.com",
+            "*.example.com.",
+            "*.127.0.0.1",
+            "*..example.com",
+        ] {
+            assert!(!accepts(bad), "{bad}");
+        }
+        let rules = ["*.example.com".to_owned(), "exact.test.dev".to_owned()];
+        for host in ["api.example.com", "eu-1.example.com", "exact.test.dev"] {
+            assert!(allows(&rules, host), "{host}");
+        }
+        for host in [
+            "example.com",
+            "a.b.example.com",
+            "api.badexample.com",
+            "badexample.com",
+            "api.example.com.evil.dev",
+            ".example.org",
+            "sub.exact.test.dev",
+            "com",
+            "",
+        ] {
+            assert!(!allows(&rules, host), "{host}");
+        }
     }
 
     /// Accept exact public host names only and never repair a near miss.
@@ -1654,7 +1710,7 @@ mod tests {
             ("uids", json!(vec![1; 65])),
             ("uids", json!(["42"])),
             ("expires_at", json!(1.5)),
-            ("domains", json!(["*.example.com"])),
+            ("domains", json!(["*.com"])),
             ("domains", Value::Null),
             ("body", json!(1)),
             ("value", json!("")),

@@ -32,12 +32,16 @@ concurrent change.
 
 The destination policy of a key consists of two fields:
 
-- `domains` lists the exact hosts the value may be sent to, at most 32. Each is
+- `domains` lists the hosts the value may be sent to, at most 32. Each is
   a lowercase ASCII DNS name of at most 253 bytes with at least one dot and a
   last label that starts with a letter. International names use punycode.
-  Ports, wildcards, IP addresses, trailing dots, duplicates and other
-  spellings are refused without normalization. An empty list permits no
-  destination.
+  Ports, IP addresses, trailing dots, duplicates and other spellings are
+  refused without normalization. An empty list permits no destination.
+  `*.example.com` covers every host exactly one label below `example.com`, as
+  in certificates. It covers neither `example.com` nor `a.b.example.com`. The
+  star must be the whole first label, and the name after it needs a dot itself.
+  The service does not know public suffixes, so it accepts `*.co.uk` or
+  `*.github.io`, below which anyone can register a host.
 - `body` also permits the value in request bodies and client WebSocket
   messages. It defaults to false.
 
@@ -84,7 +88,7 @@ Every metadata record includes `name` and `description` as strings,
 `project` as a slug or null, `mode` as `trusted` or legacy `protected`,
 `uids` as an array of numeric Unix UIDs, `expires_at` as Unix seconds or
 null, `revision` as an unsigned integer in the JavaScript safe integer
-range, `domains` as an array of host names and `body` as a boolean. The compatibility fields `url` and `method` are null or absent.
+range, `domains` as an array of allowed hosts and `body` as a boolean. The compatibility fields `url` and `method` are null or absent.
 The Unix `put` operation accepts only `mode: "trusted"` and rejects unknown
 fields. It accepts omitted or null `url` and `method` for compatibility.
 `put` creates a new key and returns `conflict` on a duplicate, including
@@ -139,7 +143,9 @@ on the list of a key of the run and the port is 443, the runner relays the
 connection to the service with `connect`. It connects to all other hosts directly,
 with the network rights of its own account. A marker sent there is worthless, and
 the service neither sees nor records the request. `connect` answers `forbidden` for
-a host outside the lists that applied when the run opened.
+a host outside the lists that applied when the run opened. If a key allows a
+wildcard and its hosts answer under any name, an eligible process can fill the use
+records with invented names and push out older ones.
 
 The service alone holds values, terminates TLS and connects to allowed hosts. It
 creates a certificate authority in memory at start. The key never leaves the
@@ -240,8 +246,8 @@ The reply to `list` is limited to 1 MiB. The new fields make each entry longer, 
 vault with more than about 1,580 keys whose descriptions all use the full 512 bytes
 no longer fits after an upgrade from 0.1.4.
 
-Unsupported are HTTP/2, gRPC, plain HTTP and `ws://`, other protocols, wildcard
-hosts, ports other than 443 and APIs that sign requests with the key.
+Unsupported are HTTP/2, gRPC, plain HTTP and `ws://`, other protocols,
+ports other than 443 and APIs that sign requests with the key.
 
 ## Client boundaries
 

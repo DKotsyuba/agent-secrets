@@ -1228,6 +1228,37 @@ async fn upstream_certificate_must_match() {
     assert!(fixture.seen().is_empty() && fixture.uses().is_empty());
 }
 
+/// A wildcard covers hosts one label below its name, at the run and at each request.
+#[tokio::test]
+async fn wildcard_covers_one_level_of_hosts() {
+    let fixture = Fixture::start(echo).await;
+    fixture.put("KEY", PLAIN, &["*.example.com"], false);
+    let run = fixture.open(&["KEY"]).await;
+    let authorized = || request("GET", "/", &[("x-key", run.marker(0))], b"");
+    for host in [API, FILES] {
+        let reply = fixture.fetch(&run, host, authorized()).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("x-key"), run.marker(0));
+        assert_eq!(fixture.seen().pop().unwrap().header("x-key"), PLAIN);
+    }
+    // The audit names the actual host.
+    let hosts: Vec<_> = fixture.uses().into_iter().map(|u| u.1).collect();
+    assert!(hosts.contains(&API.to_owned()) && hosts.contains(&FILES.to_owned()));
+
+    for host in ["example.com", "a.api.example.com", "api.example.net"] {
+        let req = json!({"op":"connect","run":run.data["run"],"host":host});
+        let (_, reply) = fixture.operation(req).await;
+        assert_eq!(reply["error"], "forbidden", "{host}");
+    }
+    let req = json!({"op":"connect","run":run.data["run"],"host":"*.example.com"});
+    assert_eq!(fixture.operation(req).await.1["error"], "invalid_request");
+
+    // A narrower list applies to the next request of the same run.
+    fixture.domains("KEY", &[FILES], false);
+    fixture.fetch(&run, API, authorized()).await.refusal(403);
+    assert_eq!(fixture.seen().len(), 2);
+}
+
 /// Full proxy bounds refuse new runs and relays but not ordinary operations.
 #[tokio::test]
 async fn ordinary_operations_survive_the_proxy_limits() {

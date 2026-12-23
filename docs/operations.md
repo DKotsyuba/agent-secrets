@@ -5,7 +5,7 @@
 The CLI and MCP are clients of the local Linux service. A client-only
 installation connects to an existing service. First-time setup requires the
 running service, its configured owner UID and a trusted socket. Use Agent
-Secrets 0.2.0 and Agent Hub 0.4.59 for fresh setup. For a legacy master-key vault,
+Secrets 0.2.1 and Agent Hub 0.4.60 for fresh setup. For a legacy master-key vault,
 follow the [legacy upgrade procedure](#upgrade-a-legacy-vault).
 The standalone owner flow uses the CLI and Hub. It requires no agent or MCP
 registration.
@@ -108,7 +108,10 @@ The CLI carries no owner session. In passkey mode `audit`, `put`, `rotate`,
 `list` and `run` cover only keys granted to the calling UID. Administer keys in
 Hub instead. In legacy mode the owner UID can use all of these commands.
 
-Allowed hosts are exact lowercase names such as `api.example.com`. A key without
+Allowed hosts are lowercase names such as `api.example.com`. `*.example.com` allows
+every host one label below `example.com`, but not `example.com` itself or deeper
+names. Use it only if one party controls all of these hosts, because each of them can
+receive the value. Prefer exact names if you know them. A key without
 allowed hosts cannot be used anywhere. Allow the body permission only if the API
 needs the key in a request body or WebSocket message, because a host that stores
 bodies can make the value readable elsewhere. See
@@ -230,6 +233,10 @@ the new service.
    unchanged. Add the body permission only where an API needs it.
 4. Programs that need the value itself, such as those that sign requests, cannot
    use Agent Secrets. Provide their credentials in another way.
+
+A vault with a wildcard host does not load in 0.2.0. Remove the wildcards before
+returning to it. Agent Hub before 0.4.60 rejects the list of such a vault, so upgrade
+Hub first.
 
 The first recorded use, or the first key with allowed hosts, adds fields that
 0.1.4 refuses to load. Take a [consistent backup](#backup-and-restore) before

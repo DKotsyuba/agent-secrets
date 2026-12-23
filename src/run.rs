@@ -2,7 +2,10 @@
 //! environment holds markers. It never sees a value. The connection that opened the
 //! run stays with this process, so that the run ends when the process does.
 
-use crate::client::{Endpoint, request};
+use crate::{
+    client::{Endpoint, request},
+    vault,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::Full;
 use hyper::{
@@ -16,7 +19,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, kill_process_group};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     convert::Infallible,
     env,
     ffi::OsString,
@@ -99,7 +102,7 @@ struct Gate {
     endpoint: Endpoint,
     run: String,
     /// Hosts that the service handles, fixed when the run opens.
-    hosts: HashSet<String>,
+    hosts: Vec<String>,
     /// The only valid user and token.
     credentials: String,
     /// One permit for each tunnel that may still be opened.
@@ -120,7 +123,7 @@ impl Runner {
         }
         let (lease, data) = request(&endpoint, json!({"op":"run","names":unique})).await?;
         let mut env = Vec::new();
-        let mut hosts = HashSet::new();
+        let mut hosts = Vec::new();
         for key in data["keys"].as_array().ok_or("unavailable")? {
             let name = key["name"].as_str().ok_or("unavailable")?;
             let marker = key["marker"].as_str().ok_or("unavailable")?;
@@ -346,7 +349,7 @@ impl Gate {
         let host = host.to_ascii_lowercase();
         // The semaphore is never closed.
         let slot = Arc::clone(&self.slots).acquire_owned().await.ok();
-        let tunnel = if port == 443 && self.hosts.contains(&host) {
+        let tunnel = if port == 443 && vault::allows(&self.hosts, &host) {
             let connect = json!({"op":"connect","run":self.run,"host":host});
             match request(&self.endpoint, connect).await {
                 Ok((stream, Value::Object(_))) => Some(Tunnel::Service(stream)),
@@ -738,8 +741,15 @@ mod tests {
     /// A listed host is reached through the service, any other host directly.
     #[tokio::test]
     async fn listed_hosts_use_the_service_and_others_do_not() {
+        for allowed in [API, "*.example.com"] {
+            listed_host(allowed).await;
+        }
+    }
+
+    /// Reach a host covered by `allowed` through the service and another directly.
+    async fn listed_host(allowed: &str) {
         let fixture = Fixture::start(echo).await;
-        fixture.put("KEY", PLAIN, &[API], false);
+        fixture.put("KEY", PLAIN, &[allowed], false);
         let (_dir, endpoint) = fixture.listen();
         let runner = Runner::open(endpoint, &["KEY".to_owned()]).await.unwrap();
         let marker = value(&runner, "KEY").to_owned();

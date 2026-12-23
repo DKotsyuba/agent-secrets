@@ -22,7 +22,9 @@ allowed for the key. The process can still do everything the key permits at that
 host, including spending. Grant keys to accounts you trust with that use, and give
 keys narrow rights at the provider.
 
-An allowed host is trusted with the value. The service masks the value in responses
+An allowed host is trusted with the value. A wildcard such as `*.example.com` trusts
+every host one label below the name, including forgotten or customer-controlled
+ones. The service masks the value in responses
 in its raw, percent-encoded, JSON-escaped and Basic forms, but cannot recognize
 other transformations. Masking covers only the keys of the current run. If a host
 stores a value, a later run without that key can read it there in clear, also from
