@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- Rust 1.101.0 builds and checks the project. New dependency releases are resolved only
+  after they are a week old. Unused dependencies fail the lint check. Release
+  binaries no longer contain build machine paths.
+
 ## 0.2.1
 
 ### Added
